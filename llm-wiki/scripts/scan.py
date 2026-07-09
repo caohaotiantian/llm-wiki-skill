@@ -19,7 +19,10 @@ import os
 import subprocess
 import sys
 import time
+from datetime import datetime, timezone
 from pathlib import Path
+
+from frontmatter import atomic_write
 
 
 # Extensions that don't need mineru extraction
@@ -52,6 +55,86 @@ def load_manifest(vault_path: Path) -> dict:
         except (json.JSONDecodeError, OSError):
             pass
     return {"sources": [], "version": 1}
+
+
+def raw_tree_hash(vault_path: Path) -> str:
+    """Deterministic SHA-256 over the sorted (relpath, file-sha256) pairs of raw/ sources.
+
+    Sensitive to content changes, additions, deletions, and renames (the path is
+    part of each pair). keep the skip set in sync with scan_raw (scan.py:86-95).
+    """
+    raw_dir = vault_path / "raw"
+    pairs = []
+    for root, dirs, files in os.walk(str(raw_dir)):
+        dirs[:] = [
+            d for d in dirs
+            if not d.startswith(".") and d != "extracted"
+        ]
+        for fname in files:
+            if fname.startswith("."):
+                continue
+            if fname.endswith(".snapshot.md"):
+                continue
+            full_path = os.path.join(root, fname)
+            rel_path = os.path.relpath(full_path, vault_path)
+            pairs.append((rel_path, file_sha256(full_path)))
+    pairs.sort()
+    blob = "\n".join(f"{p}\t{h}" for p, h in pairs)
+    return hashlib.sha256(blob.encode()).hexdigest()
+
+
+def _marker_path(vault_path: Path) -> Path:
+    return vault_path / ".last-update.json"
+
+
+def read_marker(vault_path: Path) -> dict | None:
+    """Return the parsed marker, or None if it is absent/unreadable/invalid."""
+    path = _marker_path(vault_path)
+    if not path.exists():
+        return None
+    try:
+        return json.loads(path.read_text(encoding="utf-8"))
+    except (json.JSONDecodeError, OSError):
+        return None
+
+
+def _git_head(vault_path: Path) -> str | None:
+    """Return the vault's git HEAD sha, or None if git/.git is unavailable."""
+    try:
+        result = subprocess.run(
+            ["git", "-C", str(vault_path), "rev-parse", "HEAD"],
+            capture_output=True, text=True, timeout=5,
+        )
+    except (FileNotFoundError, subprocess.TimeoutExpired, OSError):
+        return None
+    if result.returncode != 0:
+        return None
+    return result.stdout.strip()
+
+
+def write_marker(vault_path: Path) -> dict:
+    """Compute and write <vault>/.last-update.json; return the marker."""
+    marker = {
+        "raw_tree_hash": raw_tree_hash(vault_path),
+        "git_head": _git_head(vault_path),
+        "updated_at": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+    }
+    atomic_write(_marker_path(vault_path), json.dumps(marker, indent=2))
+    return marker
+
+
+def annotate_no_op(vault_path: Path, report: dict) -> None:
+    """Add update_marker + no_op to the report (does not short-circuit scan_raw)."""
+    current = raw_tree_hash(vault_path)
+    marker = read_marker(vault_path)
+    report["update_marker"] = {
+        "present": marker is not None,
+        "raw_tree_hash": current,
+        "git_head": (marker or {}).get("git_head"),
+        "updated_at": (marker or {}).get("updated_at"),
+        "matches": bool(marker and marker.get("raw_tree_hash") == current),
+    }
+    report["no_op"] = report["update_marker"]["matches"]
 
 
 def scan_raw(vault_path: Path, quality_ratio: float = MIN_QUALITY_RATIO) -> dict:
@@ -296,6 +379,11 @@ def main():
         "--quality-ratio", type=float, default=MIN_QUALITY_RATIO,
         help=f"Minimum extracted/source size ratio (default: {MIN_QUALITY_RATIO})",
     )
+    parser.add_argument(
+        "--commit-state", action="store_true",
+        help="Record the current raw/ tree hash + git HEAD as <vault>/.last-update.json "
+             "(run after a successful ingest)",
+    )
 
     args = parser.parse_args()
     vault_path = Path(args.vault_path).resolve()
@@ -304,6 +392,14 @@ def main():
         print(f"Error: {vault_path / 'raw'} does not exist. Is this a valid wiki vault?",
               file=sys.stderr)
         sys.exit(1)
+
+    if args.commit_state:
+        m = write_marker(vault_path)
+        print(
+            json.dumps(m, indent=2) if args.json_output
+            else f"Recorded update marker: {m['raw_tree_hash'][:12]}..."
+        )
+        sys.exit(0)
 
     quality_ratio = args.quality_ratio
 
@@ -330,7 +426,10 @@ def main():
     else:
         # One-shot scan
         report = scan_raw(vault_path, quality_ratio=quality_ratio)
+        annotate_no_op(vault_path, report)
         print_report(report, json_output=args.json_output)
+        if report["no_op"] and not args.json_output:
+            print("raw/ unchanged since last update (no-op)")
         if args.auto_extract and report["stats"]["total_actionable"] > 0:
             auto_extract(vault_path, report)
 

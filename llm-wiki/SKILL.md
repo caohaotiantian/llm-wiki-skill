@@ -405,9 +405,16 @@ When the wiki is in scope, scan for changes and ingest automatically:
    ```
    Detects: new files not in manifest, modified sources (hash mismatch), failed extractions (extracted file missing), low-quality extractions (<1% size ratio or <50 bytes).
 
+   The report also carries a `no_op` field (and an `update_marker` sub-object) computed from `<vault>/.last-update.json`. `no_op: true` means the `raw/` tree is byte-for-byte unchanged since the last committed ingest (see `--commit-state` below) — the agent may skip re-ingest. `no_op: false` means the `raw/` tree changed since the last committed ingest (or no marker exists yet). The `no_op` signal is authoritative for "did raw/ change": if the per-file buckets are all empty but `no_op` is `false`, a raw change slipped past per-file detection (e.g. a modified native source the manifest doesn't hash) — treat it as a real change and investigate, do not skip. `no_op` never changes the exit code and never suppresses the buckets: `failed`/`low_quality` extracted-side findings are still reported on a `no_op: true` vault.
+
 2. **New files** → extract (if binary) and ingest via the full Ingest workflow
 3. **Modified sources** → re-ingest using diff-based cascading update (below)
 4. **Failed/low-quality extractions** → retry extraction
+5. **Commit the update state (REQUIRED):** after a successful ingest, run
+   ```bash
+   python <skill-dir>/scripts/scan.py <vault-path> --commit-state
+   ```
+   This is the authoritative post-ingest step. It records the current `raw/` tree hash and git HEAD into `<vault>/.last-update.json` so the next conversation's scan reports `no_op: true` until `raw/` actually changes again. The agent MUST run it after every successful ingest — this script-written marker replaces hand-maintaining a "last processed" record. If skipped, the next scan simply re-detects (fails safe, never a false `no_op: true`).
 
 Report briefly: "Auto-ingested 2 new files, re-ingested 1 modified source. Created 5 pages, updated 2."
 
@@ -614,6 +621,18 @@ Populated entry:
 Fields: `path` (relative to vault root), `extracted` (omit for text/markdown), `extraction_method` (`mineru +ocr`, `mineru +txt`, `mineru`, `fallback`, `agent`; omit for text/markdown), `sha256`, `ingested_at` (ISO), `size_bytes`, `pages_created`, `pages_updated`. Snapshots use deterministic naming (`<source-or-extracted-path>.snapshot.md`) and are not tracked in the manifest.
 
 Compute SHA-256: `python3 -c "import hashlib,sys; print(hashlib.sha256(open(sys.argv[1],'rb').read()).hexdigest())" <file>`
+
+### .last-update.json
+
+```json
+{
+  "raw_tree_hash": "e3b0c44298fc...",
+  "git_head": "1a2b3c4d...",
+  "updated_at": "2026-07-09T14:30:00Z"
+}
+```
+
+Vault-root run marker recording the last committed ingest state. Unlike `.manifest.json` (agent-written), this file is **script-written**: it is created and updated **only** by `scan.py <vault> --commit-state` and must never be hand-edited. `raw_tree_hash` is a deterministic SHA-256 over the sorted `(relative-path, file-sha256)` pairs of every `raw/` source (same skip rules as scanning); `git_head` is the vault's git HEAD or `null` when the vault is not a git repo (diagnostic only — not part of the `no_op` predicate); `updated_at` is the ISO commit time. `scan.py <vault> --json` reads it to set the report's `no_op` field.
 
 ### .stats.json
 
