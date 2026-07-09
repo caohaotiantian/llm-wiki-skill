@@ -88,6 +88,7 @@ Every wiki page has two zones separated by `---`:
 - **Below:** Timeline — append-only evidence trail (newest first). Never edit, only extend.
 
 See `references/schema.md` for full templates and examples.
+Environment variables: see `references/configuration.md`.
 
 ### Footnote Citations (v2 page format)
 
@@ -229,6 +230,8 @@ python <skill-dir>/scripts/lint_links.py <vault-path> --files <pages...> --json
 - Append to `log.md` only after validation passes (`clean: true` in JSON output)
 
 Note: `--fix` with `--files` only repairs links in the specified files. For a complete vault-wide fix, run without `--files`.
+
+- **Thin-page review**: Before finishing, review newly-created pages for thin pages. If a page carries a single fact with no unique synthesis and would read better as a section of a related page, merge it there (or drop it). Keep — do not merge — a page that names a distinct entity or concept (a standalone node), even if currently short; and never merge a `status: stub` page (those are deliberate link-target placeholders to grow).
 
 ### Step 7: Update page scores
 
@@ -461,6 +464,8 @@ Produces added/removed/changed sections. If no snapshot exists, read the entire 
 - **Factual correction**: Update page + pages citing the corrected fact
 - **New information**: Update page + pages that benefit from new info
 - **Structural change** (rename, merge): Follow all incoming links and update references
+
+Keep the rewrite proportional to the diff. A small change — one or two changed sections — should touch the one or two pages those sections map to, not trigger a broad rewrite. Reserve vault-wide edits for structural changes (rename/merge) per Cascade depth above. This proportionality sits under the mass update safeguard (more than 10 existing pages), which remains the hard gate.
 
 ---
 
