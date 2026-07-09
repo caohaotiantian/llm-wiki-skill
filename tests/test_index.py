@@ -408,6 +408,28 @@ def test_cmd_query_no_results(capsys):
     assert "No results found" in output
 
 
+def test_cmd_query_vector_branch_delegates_to_shared_rrf():
+    """The vector branch delegates to db_ops.search_hybrid_rows (single RRF
+    source of truth), passes the query embedding and limit=20, and still
+    annotates staleness on the fused rows it returns."""
+    db = _mock_db()
+    provider = MagicMock()
+    provider.dimension.return_value = 2
+    provider.embed_batch.return_value = [[0.1, 0.2]]
+
+    fused = [
+        {"page_slug": "alpha", "chunk_source": "compiled_truth",
+         "chunk_text": "Alpha content", "score": 0.9},
+    ]
+    with patch("index.search_hybrid_rows", return_value=list(fused)) as spy:
+        with tempfile.TemporaryDirectory() as tmp:
+            results = cmd_query(db, Path(tmp), provider, "test search")
+
+    spy.assert_called_once_with(db, "test search", [0.1, 0.2], limit=20)
+    assert [r["page_slug"] for r in results] == ["alpha"]
+    assert "stale" in results[0]
+
+
 # ---------------------------------------------------------------------------
 # Staleness detection tests
 # ---------------------------------------------------------------------------

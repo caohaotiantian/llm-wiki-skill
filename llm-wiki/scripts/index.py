@@ -25,6 +25,7 @@ from pathlib import Path
 from typing import Any
 
 from chunking import chunk_page
+from db_ops import search_hybrid_rows
 from embeddings import get_provider, EmbeddingProvider
 from expansion import expand_query
 from frontmatter import parse as parse_frontmatter, parse_typed_links as _parse_typed_links_fm
@@ -534,47 +535,10 @@ def cmd_query(
             query_embedding = _average_embeddings(all_embeddings)
         else:
             query_embedding = provider.embed_batch([query_text])[0]
-        emb_literal = "[" + ",".join(str(x) for x in query_embedding) + "]"
 
-        # RRF hybrid search: vector rank + keyword rank fused via UNION ALL
-        sql = """
-        WITH
-        vector_hits AS (
-            SELECT page_slug, chunk_index, chunk_source, chunk_text,
-                   row_number() OVER (ORDER BY embedding <=> $1::vector) AS rnk
-            FROM content_chunks
-            WHERE embedding IS NOT NULL
-            ORDER BY embedding <=> $1::vector
-            LIMIT 50
-        ),
-        keyword_hits AS (
-            SELECT p.slug AS page_slug, 0 AS chunk_index,
-                   'compiled_truth' AS chunk_source, p.title AS chunk_text,
-                   row_number() OVER (ORDER BY ts_rank(search_vector, websearch_to_tsquery('english', $2)) DESC) AS rnk
-            FROM pages p, websearch_to_tsquery('english', $2) query
-            WHERE search_vector @@ query
-            ORDER BY ts_rank(search_vector, websearch_to_tsquery('english', $2)) DESC
-            LIMIT 50
-        ),
-        fused AS (
-            SELECT page_slug, chunk_text, chunk_source,
-                   SUM(1.0 / (60 + rnk)) AS score
-            FROM (
-                SELECT page_slug, chunk_text, chunk_source, rnk FROM vector_hits
-                UNION ALL
-                SELECT page_slug, chunk_text, chunk_source, rnk FROM keyword_hits
-            ) u
-            GROUP BY page_slug, chunk_text, chunk_source
-        )
-        SELECT DISTINCT ON (page_slug) page_slug, chunk_text, chunk_source, score
-        FROM fused
-        ORDER BY page_slug, score DESC
-        """
-        rows = db.query(sql, [emb_literal, query_text])
-
-        # Sort by score descending, then limit
-        rows.sort(key=lambda r: r.get("score", 0), reverse=True)
-        rows = rows[:20]
+        # RRF hybrid search: vector rank + keyword rank fused via reciprocal
+        # rank fusion. The SQL lives once in db_ops (shared with storage.py).
+        rows = search_hybrid_rows(db, query_text, query_embedding, limit=20)
     else:
         # Keyword-only fallback
         sql = """
