@@ -5,6 +5,8 @@ import sys
 import os
 import json
 
+import pytest
+
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "llm-wiki", "scripts"))
 
 from graph import (
@@ -128,6 +130,7 @@ def test_compute_centrality(tmp_path):
     assert all("slug" in r and "score" in r for r in ranking)
 
 
+@pytest.mark.requires_scipy
 def test_compute_centrality_pagerank(tmp_path):
     vault = _make_wiki(tmp_path)
     g = build_graph(vault)
