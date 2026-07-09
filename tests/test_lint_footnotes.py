@@ -1,21 +1,36 @@
 """Tests for v2 footnote lint rules (L-1..L-4) + format_version dispatch
 plus migration ops (M-1..M-5) on legacy pages."""
 
+import json
 import os
 import re
 import sys
 import textwrap
 
+import pytest
+
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "llm-wiki", "scripts"))
 
 from frontmatter import parse as parse_fm
-from lint_links import migrate_legacy_page, run_all_checks
+from lint_links import main, migrate_legacy_page, run_all_checks
 
 
 def _split(content: str):
     """Helper: parse frontmatter dict + body string from a synthetic page."""
     fm, body = parse_fm(content)
     return fm, body
+
+
+def _decode_footnotes(stdout):
+    dec, i, objs = json.JSONDecoder(), 0, []
+    while i < len(stdout):
+        while i < len(stdout) and stdout[i] in " \t\r\n":
+            i += 1
+        if i >= len(stdout):
+            break
+        obj, i = dec.raw_decode(stdout, i)
+        objs.append(obj)
+    return next((o for o in objs if isinstance(o, dict) and "footnotes" in o), None)
 
 
 # ---------------------------------------------------------------------------
@@ -792,3 +807,145 @@ def test_migrate_m5_pre_existing_footnote_byte_equal(tmp_path):
     assert "[^src-bar]" in new_content, (
         f"Expected [^src-bar] for migrator-derived id, got:\n{new_content}"
     )
+
+
+# ---------------------------------------------------------------------------
+# CLI surface: `--footnotes` flag wiring (design §7 AC-1..AC-4)
+# ---------------------------------------------------------------------------
+
+
+_BAD_PAGE = textwrap.dedent("""\
+    ---
+    format_version: 2
+    aliases: []
+    tags: []
+    sources: []
+    created: 2026-01-01
+    updated: 2026-01-01
+    status: draft
+    ---
+
+    # Bad
+
+    A claim about something[^x].
+
+    ---
+
+    ## Timeline
+
+    - 2026-01-01 - Page created.
+""")
+
+_GOOD_PAGE = textwrap.dedent("""\
+    ---
+    format_version: 2
+    aliases: []
+    tags: []
+    sources: []
+    created: 2026-01-01
+    updated: 2026-01-01
+    status: draft
+    ---
+
+    # Good
+
+    A claim about something[^src].
+
+    ---
+
+    ## Timeline
+
+    - 2026-01-01 - Page created.
+
+    [^src]: Example source note.
+""")
+
+_LEGACY_PAGE = textwrap.dedent("""\
+    ---
+    aliases: []
+    tags: []
+    sources: []
+    created: 2026-01-01
+    updated: 2026-01-01
+    status: draft
+    ---
+
+    # Legacy
+
+    Some prose with an unbalanced[^foo] ref and no matching definition.
+""")
+
+
+def _make_vault(tmp_path, name, content):
+    page = tmp_path / "wiki" / name
+    page.parent.mkdir(parents=True, exist_ok=True)
+    page.write_text(content)
+    return tmp_path
+
+
+def test_cli_footnotes_l1_reported_and_exit_1(tmp_path, monkeypatch, capsys):
+    vault = _make_vault(tmp_path, "bad.md", _BAD_PAGE)
+    monkeypatch.setattr(
+        sys, "argv",
+        ["lint_links.py", str(vault), "--footnotes", "--json"],
+    )
+
+    with pytest.raises(SystemExit) as exc:
+        main()
+
+    out = capsys.readouterr().out
+    obj = _decode_footnotes(out)
+    assert obj is not None, f"No footnotes object in stdout:\n{out}"
+    l1 = [v for v in obj["footnotes"] if v.get("rule") == "L-1"]
+    assert len(l1) >= 1, f"Expected an L-1 footnote violation, got: {obj['footnotes']}"
+    assert any(v["page"].endswith("wiki/bad.md") for v in l1), (
+        f"Expected L-1 page to end with wiki/bad.md, got: {l1}"
+    )
+    assert exc.value.code == 1
+
+
+def test_cli_footnotes_clean_v2_page_exit_0(tmp_path, monkeypatch, capsys):
+    vault = _make_vault(tmp_path, "good.md", _GOOD_PAGE)
+    monkeypatch.setattr(
+        sys, "argv",
+        ["lint_links.py", str(vault), "--footnotes", "--json"],
+    )
+
+    with pytest.raises(SystemExit) as exc:
+        main()
+
+    out = capsys.readouterr().out
+    obj = _decode_footnotes(out)
+    assert obj is not None, f"No footnotes object in stdout:\n{out}"
+    assert obj["footnotes"] == [], f"Expected no footnote violations, got: {obj['footnotes']}"
+    assert exc.value.code == 0
+
+
+def test_cli_footnotes_legacy_page_noop(tmp_path, monkeypatch, capsys):
+    vault = _make_vault(tmp_path, "legacy.md", _LEGACY_PAGE)
+    monkeypatch.setattr(
+        sys, "argv",
+        ["lint_links.py", str(vault), "--footnotes", "--json"],
+    )
+
+    with pytest.raises(SystemExit):
+        main()
+
+    out = capsys.readouterr().out
+    obj = _decode_footnotes(out)
+    assert obj is not None, f"No footnotes object in stdout:\n{out}"
+    assert obj["footnotes"] == [], f"Legacy page must emit no footnote violations, got: {obj['footnotes']}"
+
+
+def test_cli_footnotes_text_mode_prints_l1(tmp_path, monkeypatch, capsys):
+    vault = _make_vault(tmp_path, "bad.md", _BAD_PAGE)
+    monkeypatch.setattr(
+        sys, "argv",
+        ["lint_links.py", str(vault), "--footnotes"],
+    )
+
+    with pytest.raises(SystemExit):
+        main()
+
+    out = capsys.readouterr().out
+    assert "L-1" in out, f"Expected an L-1 line in text-mode output, got:\n{out}"

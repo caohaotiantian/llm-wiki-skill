@@ -1466,6 +1466,10 @@ def main():
         "--referenced-by", action="store_true",
         help="Inject/update '## Referenced by' blocks in wiki pages",
     )
+    parser.add_argument(
+        "--footnotes", action="store_true",
+        help="Run v2 footnote lint rules L-1..L-4 on scanned pages",
+    )
 
     args = parser.parse_args()
     vault_path = Path(args.vault_path).resolve()
@@ -1575,7 +1579,30 @@ def main():
         if not args.json_output:
             print(f"Injected/updated referenced-by blocks in {count} page(s).")
 
-    sys.exit(0 if report["clean"] else 1)
+    footnote_violations = []
+    if args.footnotes:
+        for rel_path in files_to_scan:
+            abs_path = (
+                rel_path
+                if os.path.isabs(rel_path)
+                else os.path.join(str(vault_path), rel_path)
+            )
+            try:
+                with open(abs_path, "r", encoding="utf-8", errors="replace") as f:
+                    content = f.read()
+            except OSError:
+                continue
+            page = os.path.relpath(abs_path, str(vault_path))
+            fm, body = _parse_fm(content)
+            footnote_violations.extend(run_all_checks(page, body, fm))
+        if args.json_output:
+            print(json.dumps({"footnotes": footnote_violations}, indent=2))
+        elif footnote_violations:
+            for v in footnote_violations:
+                print(f"{v['rule']} {v['page']}:{v['line']}:{v['col']} {v['message']}")
+
+    footnote_error = any(v.get("severity") == "error" for v in footnote_violations)
+    sys.exit(0 if report["clean"] and not footnote_error else 1)
 
 
 if __name__ == "__main__":

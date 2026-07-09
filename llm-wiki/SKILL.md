@@ -103,7 +103,7 @@ Inline `^[inferred]` / `^[ambiguous]` confidence markers (Obsidian's *inline* fo
 
 A page is treated as v2 if and only if its frontmatter contains `format_version: 2` parsed as the integer literal `2`. Absence of the key, a string `"2"`, a float `2.1`, or any other value is treated as legacy. Legacy pages keep their current format (free-form prose with inline `[[wikilinks]]` and inline `^[inferred]` markers) until migrated by `lint_links.py --fix`, which is opportunistic: a legacy page receiving `--fix` for any reason gets its compiled-truth wikilinks rewritten as footnote refs `[^id]`, its inline confidence markers moved into frontmatter, and `format_version: 2` added. Migration is idempotent — running `--fix` on a v2 page is a no-op.
 
-The four lint rules that apply only on v2 pages: every `[^id]` ref has a matching `[^id]:` definition (L-1); every `[^id]:` definition is referenced at least once, with warning severity (L-2); footnote IDs are unique within the page (L-3); all footnote definitions sit after the last timeline line (L-4).
+The four lint rules that apply only on v2 pages: every `[^id]` ref has a matching `[^id]:` definition (L-1); every `[^id]:` definition is referenced at least once, with warning severity (L-2); footnote IDs are unique within the page (L-3); all footnote definitions sit after the last timeline line (L-4). These four rules run via `lint_links.py <vault> --footnotes` (opt-in; L-1/L-3/L-4 are errors that set a non-zero exit, L-2 is a warning).
 
 ### Frontmatter
 
@@ -333,6 +333,7 @@ These are script-backed and produce structured output:
 | **Dead links** (alias mismatches + missing targets) | `lint_links.py <vault> --json` | Yes (`--fix` for aliases, stubs for missing) |
 | **Stale pages** (timeline newer than compiled truth) | `lint_links.py <vault> --stale` | No — flag for rewrite |
 | **Unbalanced pages** (5+ timeline entries since last rewrite) | `lint_links.py <vault> --unbalanced` | No — flag for review |
+| **Footnote citations** (v2 pages: L-1..L-4) | `lint_links.py <vault> --footnotes` | No — flag for fix |
 | **Orphaned pages** | `graph.py <vault> orphans` | No — add links or archive |
 | **Score staleness** | `score_pages.py <vault> --json` | Yes — full recalc |
 
