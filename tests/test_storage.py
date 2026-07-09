@@ -3,6 +3,7 @@
 
 import sys
 import os
+import textwrap
 from pathlib import Path
 
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "llm-wiki", "scripts"))
@@ -30,6 +31,44 @@ def test_page_to_markdown():
     assert "Content here." in md
     assert "---" in md  # separator
     assert "2026-01-01" in md
+
+
+def test_page_to_markdown_v2_roundtrip_preserves_complex_frontmatter():
+    """to_markdown must serialize typed-link dicts and claim strings containing
+    YAML metacharacters faithfully, so a v2 page round-trips without corruption.
+
+    Guards the storage serializer's fidelity: the previous hand-built inline-list
+    serialization emitted Python repr for dict-valued links and broke claim
+    strings on their embedded ':'/',' — this test fails on that code and passes
+    once frontmatter is serialized via PyYAML.
+    """
+    content = textwrap.dedent('''\
+        ---
+        tags: [concept]
+        links:
+          - {target: "other-page", type: "references"}
+        format_version: 2
+        claims_inferred:
+          - "Revenue grew: 10%, per the memo"
+        status: active
+        ---
+        Body sentence.[^a]
+
+        ---
+
+        - 2026-01-01 note
+
+        [^a]: source
+        ''')
+    page = _parse_page_from_markdown("p", content)
+    # sanity: the complex values parsed as structured data
+    assert page.frontmatter["links"] == [{"target": "other-page", "type": "references"}]
+    assert page.frontmatter["claims_inferred"] == ["Revenue grew: 10%, per the memo"]
+
+    reparsed = _parse_page_from_markdown("p", page.to_markdown())
+    assert reparsed.frontmatter["links"] == [{"target": "other-page", "type": "references"}]
+    assert reparsed.frontmatter["claims_inferred"] == ["Revenue grew: 10%, per the memo"]
+    assert reparsed.frontmatter.get("format_version") == 2
 
 
 def test_parse_frontmatter():

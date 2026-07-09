@@ -20,6 +20,8 @@ import json
 import os
 import re
 import sys
+
+import yaml
 from dataclasses import dataclass, field, asdict
 from pathlib import Path
 from typing import Protocol, runtime_checkable
@@ -40,24 +42,23 @@ class Page:
 
     def to_markdown(self) -> str:
         """Serialize page to markdown with YAML frontmatter."""
-        fm_lines = ["---"]
-        # Write key frontmatter fields
+        # Serialize frontmatter via PyYAML (the same library frontmatter.parse
+        # uses) so complex values — typed-link dicts, claim strings containing
+        # YAML metacharacters — round-trip faithfully instead of being flattened
+        # into a hand-built inline list. title/type dataclass fields take
+        # precedence over the dict when set (field-wins, as before).
+        fm = dict(self.frontmatter)
         if self.title:
-            fm_lines.append(f"title: {self.title}")
+            fm["title"] = self.title
         if self.type:
-            fm_lines.append(f"type: {self.type}")
-        # Write remaining frontmatter
-        skip = {"title", "type"}
-        for k, v in self.frontmatter.items():
-            if k in skip:
-                continue
-            if isinstance(v, list):
-                fm_lines.append(f"{k}: [{', '.join(str(x) for x in v)}]")
-            else:
-                fm_lines.append(f"{k}: {v}")
-        fm_lines.append("---")
-
-        parts = ["\n".join(fm_lines), ""]
+            fm["type"] = self.type
+        if fm:
+            fm_block = yaml.safe_dump(
+                fm, sort_keys=False, allow_unicode=True, default_flow_style=False
+            ).strip()
+            parts = ["---", fm_block, "---", ""]
+        else:
+            parts = ["---", "---", ""]
         if self.title:
             parts.append(f"# {self.title}")
             parts.append("")
