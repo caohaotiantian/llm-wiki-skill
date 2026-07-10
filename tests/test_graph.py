@@ -183,9 +183,9 @@ def test_build_graph_empty(tmp_path):
 def _make_typed_digraph():
     g = nx.DiGraph()
     g.add_nodes_from(["a", "b", "c", "d"])
-    g.add_edge("a", "b", link_type="depends_on")
-    g.add_edge("a", "c", link_type="references")
-    g.add_edge("d", "a", link_type="depends_on")
+    g.add_edge("a", "b", link_types=["depends_on"])
+    g.add_edge("a", "c", link_types=["references"])
+    g.add_edge("d", "a", link_types=["depends_on"])
     return g
 
 
@@ -211,3 +211,51 @@ def test_neighbors_default_unchanged():
         ("c", 1, "references"),
         ("b", 1, "depends_on"),
     }
+
+
+def _make_multitype_wiki(tmp_path):
+    """A wiki where one page links the same target under two different types."""
+    wiki = tmp_path / "wiki"
+    wiki.mkdir()
+
+    (wiki / "alpha.md").write_text(
+        '''---
+tags: [concept]
+title: Alpha
+links:
+  - {target: "beta", type: "references"}
+  - {target: "beta", type: "depends_on"}
+  - {target: "gamma", type: "references"}
+---
+
+# Alpha
+'''
+    )
+    (wiki / "beta.md").write_text("---\ntags: [concept]\ntitle: Beta\n---\n\n# Beta\n")
+    (wiki / "gamma.md").write_text("---\ntags: [concept]\ntitle: Gamma\n---\n\n# Gamma\n")
+    return tmp_path
+
+
+def test_parallel_typed_edges_both_queryable(tmp_path):
+    """alpha declares beta under BOTH references and depends_on; neither is lost."""
+    vault = _make_multitype_wiki(tmp_path)
+    g = build_graph(vault)
+
+    refs = {n["slug"] for n in find_neighbors(g, "alpha", direction="out", link_types={"references"})}
+    deps = {n["slug"] for n in find_neighbors(g, "alpha", direction="out", link_types={"depends_on"})}
+
+    # beta is reachable under EITHER declared type (the bug dropped one).
+    assert "beta" in refs
+    assert "beta" in deps
+    # gamma is references-only, so the type filter still discriminates.
+    assert "gamma" in refs
+    assert "gamma" not in deps
+
+
+def test_parallel_typed_edges_single_type_unchanged(tmp_path):
+    """A target linked under a single type still reports that one type verbatim."""
+    vault = _make_multitype_wiki(tmp_path)
+    g = build_graph(vault)
+
+    gamma = [n for n in find_neighbors(g, "alpha", direction="out") if n["slug"] == "gamma"]
+    assert gamma and gamma[0]["link_type"] == "references"

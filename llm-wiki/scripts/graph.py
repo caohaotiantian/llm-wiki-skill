@@ -89,7 +89,8 @@ def build_graph(vault_path: str | Path) -> nx.DiGraph:
     """Scan *vault_path*/wiki/ for .md files and build a NetworkX DiGraph.
 
     Nodes carry ``title``, ``tags``, ``node_type`` attributes.
-    Edges carry a ``link_type`` attribute.
+    Edges carry a ``link_types`` list attribute (one deterministic,
+    de-duplicated entry per declared relationship type).
     """
     if nx is None:
         print("Error: networkx is required for graph analysis. Install: pip install networkx", file=sys.stderr)
@@ -126,7 +127,12 @@ def build_graph(vault_path: str | Path) -> nx.DiGraph:
             target = link["target"]
             if target not in g:
                 g.add_node(target, title=target, tags=[], node_type="default")
-            g.add_edge(slug, target, link_type=link["type"])
+            if g.has_edge(slug, target):
+                types = g.edges[slug, target].setdefault("link_types", [])
+                if link["type"] not in types:
+                    types.append(link["type"])
+            else:
+                g.add_edge(slug, target, link_types=[link["type"]])
 
     # Third pass: wikilinks as fallback edges
     for fp in md_files:
@@ -138,7 +144,7 @@ def build_graph(vault_path: str | Path) -> nx.DiGraph:
             if not g.has_edge(slug, target):
                 if target not in g:
                     g.add_node(target, title=target, tags=[], node_type="default")
-                g.add_edge(slug, target, link_type="references")
+                g.add_edge(slug, target, link_types=["references"])
 
     return g
 
@@ -157,9 +163,10 @@ def find_neighbors(
     """Return pages within *depth* hops of *slug*.
 
     ``direction`` selects ``out`` (outgoing edges), ``in`` (incoming edges), or
-    ``both`` (undirected).  ``link_types``, when given, keeps only edges whose
-    ``link_type`` is in the set.  With the defaults (``both`` and no
-    ``link_types``) traversal is the plain undirected search.
+    ``both`` (undirected).  ``link_types``, when given, keeps only edges that
+    declare at least one of those types (set-intersection against the edge's
+    ``link_types`` list).  With the defaults (``both`` and no ``link_types``)
+    traversal is the plain undirected search.
 
     Each result is ``{"slug": ..., "distance": ..., "link_type": ...}``.
     """
@@ -172,7 +179,7 @@ def find_neighbors(
         filtered = nx.DiGraph()
         filtered.add_nodes_from(g)
         for u, v, data in g.edges(data=True):
-            if link_types is None or data.get("link_type") in link_types:
+            if link_types is None or (link_types & set(data.get("link_types", []))):
                 filtered.add_edge(u, v)
         if direction == "out":
             search = filtered
@@ -185,12 +192,12 @@ def find_neighbors(
     for node, dist in sorted(lengths.items(), key=lambda x: x[1]):
         if node == slug:
             continue
-        # Determine link type from direct edge if present
+        # Determine link type(s) from direct edge if present
         lt = ""
         if g.has_edge(slug, node):
-            lt = g.edges[slug, node].get("link_type", "")
+            lt = ",".join(g.edges[slug, node].get("link_types", []))
         elif g.has_edge(node, slug):
-            lt = g.edges[node, slug].get("link_type", "")
+            lt = ",".join(g.edges[node, slug].get("link_types", []))
         results.append({"slug": node, "distance": dist, "link_type": lt})
     return results
 
@@ -216,7 +223,7 @@ def find_shortest_path(
     for i, node in enumerate(nodes):
         lt = ""
         if i > 0:
-            lt = g.edges[nodes[i - 1], node].get("link_type", "")
+            lt = ",".join(g.edges[nodes[i - 1], node].get("link_types", []))
         result.append({"slug": node, "link_type": lt})
     return result
 
@@ -334,7 +341,7 @@ def export_html(g: nx.DiGraph) -> str:
                 "data": {
                     "source": u,
                     "target": v,
-                    "link_type": data.get("link_type", ""),
+                    "link_type": ",".join(data.get("link_types", [])),
                 },
             }
         )
