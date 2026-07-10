@@ -54,3 +54,26 @@ def test_skill_documents_m2_code_symbols():
 
     # (iii) The optional tree-sitter install (degrades gracefully when absent).
     assert "tree-sitter" in text
+
+
+def test_skill_documents_m4_codegraph():
+    text = _skill_text()
+
+    # (i) The M4 cross-file commands: the import-aware code graph and change-impact.
+    # Both are absent from the pre-M4 SKILL.md (the M2 section documents only
+    # `repomap`), so they gate the M4 additions.
+    assert "codegraph" in text
+    assert "impact --changed" in text
+    assert "--since" in text
+
+    # (ii) The import-aware / approximate scope. "import-aware" and "compiler-precise"
+    # are both absent pre-M4 — the M2 repomap paragraph already says "approximate", so
+    # that word alone is not a tripwire; these two are.
+    assert "import-aware" in text
+    assert "compiler-precise" in text
+
+    # (iii) The resolution diagnostic that surfaces name-based fallback. "resolution_rate"
+    # and the underscore edge tag "name_based" are absent pre-M4 (the M2 section uses the
+    # hyphenated "name-based"), so they gate the diagnostic documentation.
+    assert "resolution_rate" in text
+    assert "name_based" in text

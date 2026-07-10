@@ -611,6 +611,19 @@ python <skill-dir>/scripts/code_symbols.py <source-dir> repomap --json   # ranke
 
 It builds a name-based definition/reference graph (a file referencing name `n` links to the files defining `n`) and ranks files by a scipy-free PageRank. Edges are **name-based / approximate** — a reference to `foo` links to any definition of `foo`, not the resolved one — so the map is for ranking and overview, not precise navigation.
 
+`code_symbols.py` also builds an **import-aware cross-file dependency graph** and answers change-impact queries:
+
+```bash
+python <skill-dir>/scripts/code_symbols.py <source-dir> codegraph                  # typed edge table
+python <skill-dir>/scripts/code_symbols.py <source-dir> codegraph --json           # typed edges + resolution diagnostic
+python <skill-dir>/scripts/code_symbols.py <source-dir> impact --changed <files>   # files that transitively depend on a change
+python <skill-dir>/scripts/code_symbols.py <source-dir> impact --since             # derive the changed set from git via .last-update.json
+```
+
+`codegraph` resolves each reference through the file's own imports — a named import bound to the file that defines it, or a whole-module `X.y()` call resolved through its import binding — and emits typed edges (`imports`, `references`, and a deduped `depends_on` used for impact), each tagged `resolved` or `name_based`. `impact` closes the reverse `depends_on` graph from a changed set (given via `--changed`, or derived from git with `--since` using `<dir>/.last-update.json`), returning each affected file with its shortest path back to a change.
+
+Resolution is **import-aware for Python, JavaScript, TypeScript, and TSX**; the other six languages (Go, Rust, Java, Ruby, C, C++) keep name-based edges. It is **approximate, not compiler-precise** — unresolved imports (star / dynamic imports, path aliases, third-party or stdlib modules) fall back to name-based edges, and a `resolution_rate` diagnostic (the `resolved_edges` and `name_based_edges` counts, and their ratio `resolved / (resolved + name_based)`) surfaces the fraction of reference edges that resolved, so any fallback is visible rather than silent.
+
 Enable with `pip install tree-sitter tree-sitter-language-pack`. The dependency is optional and isolated: `code_symbols.py` is its only importer. Without it, ingest degrades to the plain native passthrough (the `## Symbols` section is simply absent) and the core pipeline is unaffected.
 
 ### Text Chunking
