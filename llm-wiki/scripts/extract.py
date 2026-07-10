@@ -114,8 +114,8 @@ def extract_directory_with_mineru(
 
     Returns a list of ``(source_path, output_path, error)`` tuples — ``error`` is
     ``None`` on success, otherwise a short reason string and ``output_path`` is
-    ``None``. Non-mineru (``NATIVE_EXTENSIONS``) files are not handled here; the
-    CLI wrapper processes those separately.
+    ``None``. Native (``is_native``) files are not handled here (the CLI wrapper
+    processes those separately) and likely-secret files are skipped entirely.
     """
     _require_mineru()
 
@@ -124,8 +124,7 @@ def extract_directory_with_mineru(
         full = os.path.join(input_dir, name)
         if not os.path.isfile(full) or name.startswith("."):
             continue
-        ext = os.path.splitext(name)[1].lower()
-        if ext in NATIVE_EXTENSIONS:
+        if is_secret(full) or is_native(full):
             continue
         stem = os.path.splitext(name)[0]
         # If multiple files share a stem, later entries win — mineru's per-stem
@@ -188,17 +187,22 @@ def extract_directory_with_mineru(
 
 
 def extract_fallback(input_path: str) -> str:
-    """Fallback extraction for common text/code formats without mineru."""
+    """Fallback extraction for text/code formats without mineru.
+
+    Code extensions are wrapped in a fenced block tagged with the language; text
+    extensions and unlisted files that sniff as text are passed through verbatim.
+    Only a non-text file with an unknown extension raises.
+    """
     ext = os.path.splitext(input_path)[1].lower()
 
-    if ext in (".md", ".txt", ".csv", ".json", ".xml", ".yaml", ".yml"):
-        with open(input_path, "r", encoding="utf-8", errors="replace") as f:
-            return f.read()
-
-    if ext in (".py", ".js", ".ts", ".go", ".rs", ".java", ".c", ".cpp", ".h", ".rb", ".sh"):
+    if ext in CODE_EXTENSIONS:
         with open(input_path, "r", encoding="utf-8", errors="replace") as f:
             content = f.read()
         return f"```{ext.lstrip('.')}\n{content}\n```"
+
+    if ext in TEXT_EXTENSIONS or looks_like_text(input_path):
+        with open(input_path, "r", encoding="utf-8", errors="replace") as f:
+            return f.read()
 
     raise ValueError(
         f"Cannot extract text from {ext} files without the 'mineru' CLI.\n"
@@ -206,10 +210,74 @@ def extract_fallback(input_path: str) -> str:
     )
 
 
-# Extensions that are handled natively (no mineru needed)
-TEXT_EXTENSIONS = {".md", ".txt", ".csv", ".json", ".xml", ".yaml", ".yml"}
-CODE_EXTENSIONS = {".py", ".js", ".ts", ".go", ".rs", ".java", ".c", ".cpp", ".h", ".rb", ".sh"}
+# Extensions that are handled natively (no mineru needed). Text/markup files are
+# passed through verbatim; code files are wrapped in a fenced block tagged with
+# the language.
+TEXT_EXTENSIONS = {
+    ".md", ".txt", ".csv", ".json", ".xml", ".yaml", ".yml",
+    ".rst", ".adoc", ".asciidoc", ".tex", ".org", ".textile", ".markdown",
+    ".mdx", ".rmd", ".toml", ".ini", ".cfg", ".conf", ".properties",
+    ".tsv", ".tf", ".tfvars", ".hcl",
+}
+CODE_EXTENSIONS = {
+    ".py", ".js", ".ts", ".go", ".rs", ".java", ".c", ".cpp", ".h", ".rb", ".sh",
+    ".tsx", ".jsx", ".mjs", ".cjs", ".kt", ".kts", ".swift", ".scala", ".cs",
+    ".php", ".pl", ".pm", ".lua", ".r", ".dart", ".ex", ".exs", ".clj", ".cljs",
+    ".hs", ".ml", ".mli", ".jl", ".groovy", ".gradle", ".cc", ".cxx", ".hpp",
+    ".hh", ".hxx", ".fs", ".vb", ".sql", ".proto", ".graphql", ".gql", ".sol",
+    ".zig", ".nim", ".vue", ".svelte", ".astro", ".bash", ".zsh", ".fish",
+    ".ps1", ".bat", ".cmd", ".css", ".scss", ".sass", ".less",
+}
 NATIVE_EXTENSIONS = TEXT_EXTENSIONS | CODE_EXTENSIONS
+
+# Known binary/structured-document formats that always route to mineru (bypassing
+# the text sniff) so their structured extraction is never lost to a raw passthrough.
+MINERU_EXTENSIONS = {
+    ".pdf", ".docx", ".pptx", ".xlsx", ".epub",
+    ".png", ".jpg", ".jpeg", ".gif", ".bmp", ".tiff", ".webp",
+    ".html", ".htm",
+}
+
+# High-confidence filename denylist for likely-secret files, kept out of the KB.
+SECRET_BASENAMES = {
+    ".npmrc", ".pypirc", ".netrc", "credentials",
+    "id_rsa", "id_dsa", "id_ecdsa", "id_ed25519",
+}
+SECRET_SUFFIXES = {".pem", ".key", ".p12", ".pfx", ".keystore", ".crt", ".cer"}
+
+
+def looks_like_text(path: str) -> bool:
+    """Return True if the file has no NUL byte in its first 8192 bytes.
+
+    A NUL byte in a leading window is the standard binary-file heuristic used by
+    git, grep, and diff. The read is bounded to 8192 bytes so the cost is O(8 KB)
+    regardless of file size.
+    """
+    with open(path, "rb") as f:
+        chunk = f.read(8192)
+    return b"\x00" not in chunk
+
+
+def is_native(path: str) -> bool:
+    """Return True if ``path`` can be ingested without mineru.
+
+    A file is native when its extension is on the allowlist, or when it is not a
+    known mineru format and its leading bytes sniff as text.
+    """
+    ext = os.path.splitext(path)[1].lower()
+    return ext in NATIVE_EXTENSIONS or (
+        ext not in MINERU_EXTENSIONS and looks_like_text(path)
+    )
+
+
+def is_secret(path: str) -> bool:
+    """Return True if ``path``'s basename matches the likely-secret denylist."""
+    name = os.path.basename(path)
+    if name == ".env" or name.startswith(".env."):
+        return True
+    if name in SECRET_BASENAMES:
+        return True
+    return os.path.splitext(name)[1].lower() in SECRET_SUFFIXES
 
 
 def default_output_path(input_path: str) -> str:
@@ -260,8 +328,13 @@ def _run_batch(
         full = os.path.join(input_dir, name)
         if not os.path.isfile(full) or name.startswith("."):
             continue
-        ext = os.path.splitext(name)[1].lower()
-        if ext in NATIVE_EXTENSIONS:
+        if is_secret(full):
+            print(
+                f"Warning: {full} looks like a secret file; skipping ingest.",
+                file=sys.stderr,
+            )
+            continue
+        if is_native(full):
             native_sources.append(full)
         else:
             mineru_candidates += 1
@@ -353,6 +426,11 @@ def main():
         "--end", type=int, default=None,
         help="Last page to process (0-based, for large PDFs)",
     )
+    parser.add_argument(
+        "--allow-secrets", action="store_true",
+        help="Ingest files matching the secret denylist (.env, keys, credentials) "
+             "instead of skipping them",
+    )
 
     args = parser.parse_args()
     input_path = args.input
@@ -390,10 +468,16 @@ def main():
         )
         return
 
-    ext = os.path.splitext(input_path)[1].lower()
+    if is_secret(input_path) and not args.allow_secrets:
+        print(
+            f"Warning: {input_path} looks like a secret file; skipping ingest. "
+            f"Use --allow-secrets to override.",
+            file=sys.stderr,
+        )
+        return
 
-    # Text/code files don't need extraction — read directly
-    if ext in NATIVE_EXTENSIONS:
+    # Text/code files (and unlisted files that sniff as text) are read directly
+    if is_native(input_path):
         if output_path is None:
             output_path = default_output_path(input_path)
 
@@ -441,8 +525,17 @@ def main():
         elif ocr is False:
             method += " +txt"
     except FileNotFoundError as e:
-        print(f"Error: {e}")
-        sys.exit(1)
+        if looks_like_text(input_path):
+            print(
+                f"Warning: mineru unavailable; ingesting {input_path} as native "
+                f"text. {e}",
+                file=sys.stderr,
+            )
+            content = extract_fallback(input_path)
+            method = "fallback"
+        else:
+            print(f"Error: {e}")
+            sys.exit(1)
     except RuntimeError as e:
         print(f"Error: mineru extraction failed: {e}")
         sys.exit(1)
