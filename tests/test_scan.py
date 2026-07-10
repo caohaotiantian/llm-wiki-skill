@@ -11,6 +11,7 @@ import pytest
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "llm-wiki", "scripts"))
 
 import scan
+import extract
 
 
 def _make_vault(tmp_path, sources=None):
@@ -193,3 +194,106 @@ def test_backward_compat_no_marker(tmp_path, monkeypatch, capsys):
     new_paths = [f["path"] for f in report["new"]]
     assert any(p.endswith("fresh.md") for p in new_paths)
     assert code == 1  # new source => actionable => exit 1
+
+
+# T2.1 ---------------------------------------------------------------------
+
+def test_native_extensions_shared_with_extract():
+    assert scan.NATIVE_EXTENSIONS is extract.NATIVE_EXTENSIONS
+    assert scan.is_native is extract.is_native
+    assert scan.is_secret is extract.is_secret
+
+
+# T2.2 ---------------------------------------------------------------------
+
+def test_modified_native_source_named(tmp_path):
+    vault = _make_vault(tmp_path, {"app.py": b"print('v1')\n"})
+    raw = vault / "raw"
+    app = raw / "app.py"
+    current_sha = scan.file_sha256(str(app))
+    manifest = {
+        "version": 1,
+        "sources": [
+            {
+                "path": "raw/app.py",
+                "sha256": current_sha,
+                "extracted": "raw/extracted/app.py.md",
+            }
+        ],
+    }
+    (raw / ".manifest.json").write_text(json.dumps(manifest), encoding="utf-8")
+
+    # rewrite the native source so its hash no longer matches the manifest
+    app.write_bytes(b"print('v2 -- changed')\n")
+
+    report = scan.scan_raw(vault)
+    modified_paths = [f["path"] for f in report["modified"]]
+    new_paths = [f["path"] for f in report["new"]]
+    assert any(p.endswith("app.py") for p in modified_paths)
+    assert not any(p.endswith("app.py") for p in new_paths)
+    assert not any(p.endswith("app.py") for p in report["ok"])
+
+    # Legacy manifest: an entry without sha256 degrades gracefully (not modified)
+    vault2 = _make_vault(tmp_path / "legacy", {"app.py": b"print('v1')\n"})
+    raw2 = vault2 / "raw"
+    manifest2 = {
+        "version": 1,
+        "sources": [{"path": "raw/app.py", "extracted": "raw/extracted/app.py.md"}],
+    }
+    (raw2 / ".manifest.json").write_text(json.dumps(manifest2), encoding="utf-8")
+    (raw2 / "app.py").write_bytes(b"print('v2 -- changed')\n")
+
+    report2 = scan.scan_raw(vault2)
+    assert not any(f["path"].endswith("app.py") for f in report2["modified"])
+
+
+# T2.3 ---------------------------------------------------------------------
+
+def test_secret_files_skipped_in_scan(tmp_path):
+    vault = _make_vault(tmp_path, {
+        "id_rsa": b"-----BEGIN OPENSSH PRIVATE KEY-----\nnot-a-real-key\n",
+        ".env": b"API_TOKEN=super-secret\n",
+        "app.py": b"print('hello')\n",
+    })
+
+    report = scan.scan_raw(vault)
+    skipped_paths = [f["path"] for f in report["skipped_secret"]]
+    assert any(p.endswith("id_rsa") for p in skipped_paths)
+    assert any(p.endswith(".env") for p in skipped_paths)
+
+    actionable = (
+        report["new"] + report["failed"] + report["low_quality"] + report["modified"]
+    )
+    actionable_paths = [f["path"] for f in actionable]
+    assert not any(p.endswith("id_rsa") for p in actionable_paths)
+    assert not any(p.endswith(".env") for p in actionable_paths)
+    # Only app.py is actionable; the secrets do not inflate the count.
+    assert report["stats"]["total_actionable"] == 1
+    assert any(p.endswith("app.py") for p in actionable_paths)
+
+    # A non-dotfile secret must not change raw_tree_hash (else it would false-flag drift).
+    h_with = scan.raw_tree_hash(vault)
+    (vault / "raw" / "id_rsa").unlink()
+    h_without = scan.raw_tree_hash(vault)
+    assert h_with == h_without
+
+
+def test_skipped_secret_surfaced_in_human_report(tmp_path, monkeypatch, capsys):
+    vault = _make_vault(tmp_path, {"id_rsa": b"-----BEGIN OPENSSH PRIVATE KEY-----\nx\n"})
+    code, _, out = _run_main(monkeypatch, capsys, ["scan.py", str(vault)])
+    # A skipped secret is informational (not actionable) but must be visible to the
+    # user in the default human-readable report, not only in --json.
+    assert "SKIPPED" in out
+    assert "id_rsa" in out
+    assert code == 0
+
+
+# T2.4 ---------------------------------------------------------------------
+
+def test_sniff_native_unknown_ext_classified_text(tmp_path):
+    vault = _make_vault(tmp_path, {"foo.xyz": b"plain utf-8 text with no NUL bytes\n"})
+
+    report = scan.scan_raw(vault)
+    xyz_entries = [f for f in report["new"] if f["path"].endswith("foo.xyz")]
+    assert len(xyz_entries) == 1
+    assert xyz_entries[0]["type"] == "text"

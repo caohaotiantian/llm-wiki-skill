@@ -23,13 +23,8 @@ from datetime import datetime, timezone
 from pathlib import Path
 
 from frontmatter import atomic_write
+from extract import NATIVE_EXTENSIONS, is_native, is_secret
 
-
-# Extensions that don't need mineru extraction
-NATIVE_EXTENSIONS = {
-    ".md", ".txt", ".csv", ".json", ".xml", ".yaml", ".yml",
-    ".py", ".js", ".ts", ".go", ".rs", ".java", ".c", ".cpp", ".h", ".rb", ".sh",
-}
 
 # Minimum extracted-to-source size ratio to consider extraction acceptable.
 # Below this threshold the extraction is flagged as low quality.
@@ -71,11 +66,13 @@ def raw_tree_hash(vault_path: Path) -> str:
             if not d.startswith(".") and d != "extracted"
         ]
         for fname in files:
+            full_path = os.path.join(root, fname)
+            if is_secret(full_path):
+                continue
             if fname.startswith("."):
                 continue
             if fname.endswith(".snapshot.md"):
                 continue
-            full_path = os.path.join(root, fname)
             rel_path = os.path.relpath(full_path, vault_path)
             pairs.append((rel_path, file_sha256(full_path)))
     pairs.sort()
@@ -146,6 +143,7 @@ def scan_raw(vault_path: Path, quality_ratio: float = MIN_QUALITY_RATIO) -> dict
         low_quality: list of extracted files that look suspiciously small/empty
         modified: list of files whose hash differs from manifest
         ok: list of files that are fine
+        skipped_secret: list of likely-secret files excluded from ingest
         stats: summary counts
     """
     raw_dir = vault_path / "raw"
@@ -162,6 +160,7 @@ def scan_raw(vault_path: Path, quality_ratio: float = MIN_QUALITY_RATIO) -> dict
     low_quality = []
     modified = []
     ok = []
+    skipped_secret = []
 
     # Walk raw/ for all non-hidden files
     for root, dirs, files in os.walk(str(raw_dir)):
@@ -171,24 +170,34 @@ def scan_raw(vault_path: Path, quality_ratio: float = MIN_QUALITY_RATIO) -> dict
             if not d.startswith(".") and d != "extracted"
         ]
         for fname in files:
+            full_path = os.path.join(root, fname)
+            rel_path = os.path.relpath(full_path, vault_path)
+            if is_secret(full_path):
+                skipped_secret.append({"path": rel_path})
+                continue
             if fname.startswith("."):
                 continue
             # Skip snapshot files
             if fname.endswith(".snapshot.md"):
                 continue
 
-            full_path = os.path.join(root, fname)
-            rel_path = os.path.relpath(full_path, vault_path)
-            ext = os.path.splitext(fname)[1].lower()
-
-            # Native text/code files don't need extraction but may be new
-            if ext in NATIVE_EXTENSIONS:
+            # Native text/code files don't need extraction but may be new or modified
+            if is_native(full_path):
                 if rel_path not in manifest_by_path:
                     new_files.append({
                         "path": rel_path,
                         "size_bytes": os.path.getsize(full_path),
                         "type": "text",
                     })
+                else:
+                    entry = manifest_by_path[rel_path]
+                    current_hash = file_sha256(full_path)
+                    if entry.get("sha256") and current_hash != entry["sha256"]:
+                        modified.append({
+                            "path": rel_path,
+                            "old_hash": entry["sha256"][:12] + "...",
+                            "new_hash": current_hash[:12] + "...",
+                        })
                 continue
 
             # Determine expected extracted path (preserving subdirectory structure)
@@ -268,12 +277,14 @@ def scan_raw(vault_path: Path, quality_ratio: float = MIN_QUALITY_RATIO) -> dict
         "low_quality": low_quality,
         "modified": modified,
         "ok": ok,
+        "skipped_secret": skipped_secret,
         "stats": {
             "new": len(new_files),
             "failed": len(failed),
             "low_quality": len(low_quality),
             "modified": len(modified),
             "ok": len(ok),
+            "skipped_secret": len(skipped_secret),
             "total_actionable": len(new_files) + len(failed) + len(low_quality) + len(modified),
         },
     }
@@ -284,6 +295,13 @@ def print_report(report: dict, json_output: bool = False) -> None:
     if json_output:
         print(json.dumps(report, indent=2))
         return
+
+    skipped = report.get("skipped_secret") or []
+    if skipped:
+        print(f"SKIPPED ({len(skipped)} likely-secret file(s) not ingested):")
+        for f in skipped:
+            print(f"  ~ {f['path']}  (looks like a secret; ingest suppressed)")
+        print()
 
     stats = report["stats"]
     total = stats["total_actionable"]
