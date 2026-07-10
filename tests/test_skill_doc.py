@@ -38,3 +38,19 @@ def test_skill_documents_m1_capabilities():
     # alone already appears in the pre-existing auto-ingest section.
     assert "wiki-maintenance.yml" in text
     assert "scan.py" in text
+
+
+def test_skill_documents_m2_code_symbols():
+    text = _skill_text()
+
+    # (i) The optional code-symbol capability: code_symbols.py extracts a
+    # per-file `## Symbols` outline. Both tokens are absent from the pre-M2
+    # SKILL.md, so they gate the M2 code-structure section.
+    assert "code_symbols" in text
+    assert "## Symbols" in text
+
+    # (ii) The ranked repo-map command.
+    assert "repomap" in text
+
+    # (iii) The optional tree-sitter install (degrades gracefully when absent).
+    assert "tree-sitter" in text

@@ -598,6 +598,21 @@ python <skill-dir>/scripts/scan.py <vault-path> --json          # find work
 python <skill-dir>/scripts/scan.py <vault-path> --auto-extract   # scan + extract
 ```
 
+### Code Structure (optional)
+
+Native code files gain a deterministic `## Symbols` outline — the functions, classes, methods, and imports defined in the file — when the optional `tree-sitter` dependency is installed. During native ingest (both single-file and batch `extract.py`), the outline is inserted into the extracted markdown after the `# Extracted:` header and before the fenced source block, so the file's API surface is immediately keyword-searchable. Coverage spans 10 common languages (Python, JavaScript, TypeScript, TSX, Go, Rust, Java, Ruby, C, C++); a file in any other language ingests natively with no `## Symbols` section.
+
+`scripts/code_symbols.py` also builds an Aider-style **repo map** — a ranked overview of which files matter most:
+
+```bash
+python <skill-dir>/scripts/code_symbols.py <source-dir> repomap          # ranked markdown table
+python <skill-dir>/scripts/code_symbols.py <source-dir> repomap --json   # ranked files + edge set
+```
+
+It builds a name-based definition/reference graph (a file referencing name `n` links to the files defining `n`) and ranks files by a scipy-free PageRank. Edges are **name-based / approximate** — a reference to `foo` links to any definition of `foo`, not the resolved one — so the map is for ranking and overview, not precise navigation.
+
+Enable with `pip install tree-sitter tree-sitter-language-pack`. The dependency is optional and isolated: `code_symbols.py` is its only importer. Without it, ingest degrades to the plain native passthrough (the `## Symbols` section is simply absent) and the core pipeline is unaffected.
+
 ### Text Chunking
 
 `scripts/chunking.py` splits pages into ~300-word chunks with 50-word overlap for embedding. Page-aware mode separates compiled truth from timeline. Used internally by `index.py` — agents rarely call this directly.

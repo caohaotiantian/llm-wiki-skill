@@ -58,6 +58,7 @@ my-wiki/
 - **Scaling guidance** — Strategies for 100+ sources / 500+ pages (index splitting, targeted lint, log rotation)
 - **Session scoping** — Prevents infinite reprocessing loops across conversations
 - **Universal source ingest** — Read code, config, and markup in any common syntax (`.py`, `.ts/.tsx`, `.go`, `.rs`, `.java`, `.sql`, `.toml`, `.proto`, `.vue`, `.rst`, …) natively — no extraction tool required. Any text file is admitted; likely-secret files (`.env`, private keys, credentials) are skipped with a warning
+- **Code structure & repo map** — Optional `tree-sitter` layer that adds a per-file `## Symbols` outline (functions, classes, methods, imports across 10 languages) to ingested code, plus an Aider-style ranked repo map (`code_symbols.py <dir> repomap`, `--json`). Fully optional — without `tree-sitter` installed, ingest degrades to plain native passthrough
 - **Optional MineRU integration** — Extract text from PDFs, DOCX, images, and more. Auto-detects OCR; `--ocr` / `--no-ocr` overrides, `--fast` CPU pipeline backend, `--start`/`--end` for page ranges
 - **Periodic scanning** — Detect new, failed, low-quality, or changed sources; retry automatically
 - **Link validation** — Detects alias mismatches (`[[alias]]` that should be `[[filename|alias]]`) and missing link targets. Auto-fix rewrites aliases to correct pipe syntax, preserving display text and heading anchors. Runs as post-ingest validation and during lint.
