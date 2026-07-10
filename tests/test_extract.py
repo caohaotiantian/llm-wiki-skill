@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Tests for extract.py universal ingest, classifiers, secret guard, and degrade."""
 
+import ast
 import os
 import sys
 
@@ -181,3 +182,117 @@ def test_secret_skipped_on_ingest(tmp_path, monkeypatch, capsys):
     extract.main()
     assert (batch / "extracted" / "app.py.md").exists()
     assert not (batch / "extracted" / "id_rsa.md").exists()
+
+
+# T2.1 ---------------------------------------------------------------------
+
+@pytest.mark.requires_tree_sitter
+def test_symbols_section_enriches_single_file(tmp_path, monkeypatch):
+    raw = tmp_path / "raw"
+    raw.mkdir()
+    src = raw / "mod.py"
+    src.write_text('def greet():\n    return "hi"\n', encoding="utf-8")
+
+    monkeypatch.setattr(sys, "argv", ["extract.py", str(src)])
+    extract.main()
+
+    out = raw / "extracted" / "mod.py.md"
+    assert out.exists()
+    text = out.read_text(encoding="utf-8")
+
+    symbols_start = text.index("## Symbols")
+    fence_start = text.index("```")
+    # header, then the ## Symbols outline, then the fenced code block
+    assert text.index("# Extracted:") < symbols_start < fence_start
+    # the outline names the known symbol and the fenced source block survives
+    assert "greet" in text[symbols_start:fence_start]
+    assert "```py" in text
+
+
+# T2.2 ---------------------------------------------------------------------
+
+@pytest.mark.requires_tree_sitter
+def test_symbols_section_enriches_batch(tmp_path, monkeypatch):
+    raw = tmp_path / "raw"
+    raw.mkdir()
+    (raw / "mod.py").write_text('def greet():\n    return "hi"\n', encoding="utf-8")
+
+    monkeypatch.setattr(sys, "argv", ["extract.py", str(raw)])
+    extract.main()
+
+    out = raw / "extracted" / "mod.py.md"
+    assert out.exists()
+    text = out.read_text(encoding="utf-8")
+
+    symbols_start = text.index("## Symbols")
+    fence_start = text.index("```")
+    assert text.index("# Extracted:") < symbols_start < fence_start
+    assert "greet" in text[symbols_start:fence_start]
+    assert "```py" in text
+
+
+# T2.3 ---------------------------------------------------------------------
+
+def test_extract_degrades_without_code_symbols(tmp_path, monkeypatch):
+    # extract.py must carry no module-level tree-sitter / code_symbols import,
+    # so importing it can never hard-depend on the optional dependency.
+    with open(extract.__file__, "r", encoding="utf-8") as f:
+        source = f.read()
+    module_imports: set[str] = set()
+    for node in ast.parse(source).body:
+        if isinstance(node, ast.Import):
+            for alias in node.names:
+                module_imports.add(alias.name.split(".")[0])
+        elif isinstance(node, ast.ImportFrom) and node.module:
+            module_imports.add(node.module.split(".")[0])
+    assert "tree_sitter" not in module_imports
+    assert "tree_sitter_language_pack" not in module_imports
+    assert "code_symbols" not in module_imports
+
+    # code_symbols import forced to fail: extract must still produce M1 output.
+    monkeypatch.setitem(sys.modules, "code_symbols", None)
+
+    raw = tmp_path / "raw"
+    raw.mkdir()
+    src = raw / "mod.py"
+    body = 'def greet():\n    return "hi"\n'
+    src.write_text(body, encoding="utf-8")
+
+    monkeypatch.setattr(sys, "argv", ["extract.py", str(src)])
+    extract.main()
+
+    out = raw / "extracted" / "mod.py.md"
+    assert out.exists()
+    text = out.read_text(encoding="utf-8")
+
+    # Exactly the M1 output: no Symbols section, fenced block only, no exception.
+    assert "## Symbols" not in text
+    expected = (
+        "# Extracted: mod.py\n\n> Extraction method: fallback\n\n"
+        f"```py\n{body}\n```"
+    )
+    assert text == expected
+
+
+def test_extract_degrades_when_tree_sitter_unavailable(tmp_path, monkeypatch):
+    # The realistic production degrade path: code_symbols.py ships with the repo,
+    # but tree-sitter is not installed, so TREE_SITTER_AVAILABLE is False.
+    import code_symbols
+    monkeypatch.setattr(code_symbols, "TREE_SITTER_AVAILABLE", False)
+
+    raw = tmp_path / "raw"
+    raw.mkdir()
+    src = raw / "mod.py"
+    body = 'def greet():\n    return "hi"\n'
+    src.write_text(body, encoding="utf-8")
+
+    monkeypatch.setattr(sys, "argv", ["extract.py", str(src)])
+    extract.main()
+
+    text = (raw / "extracted" / "mod.py.md").read_text(encoding="utf-8")
+    assert "## Symbols" not in text
+    expected = (
+        "# Extracted: mod.py\n\n> Extraction method: fallback\n\n"
+        f"```py\n{body}\n```"
+    )
+    assert text == expected

@@ -313,6 +313,29 @@ def default_output_path(input_path: str) -> str:
     return os.path.join(extracted_dir, filename + ".md")
 
 
+def _symbols_section(src_path: str) -> str:
+    """Return a ``## Symbols`` outline (trailing blank line included) for ``src_path``.
+
+    Returns ``""`` when the optional tree-sitter dependency is absent or the file
+    yields no symbols. The ``code_symbols`` import is local so extract.py keeps zero
+    module-level tree-sitter dependency and ingest degrades to M1 output when it is
+    unavailable.
+    """
+    try:
+        import code_symbols
+    except ImportError:
+        return ""
+    if not code_symbols.TREE_SITTER_AVAILABLE:
+        return ""
+    try:
+        symbols = code_symbols.extract_symbols(src_path)
+    except Exception:
+        return ""
+    if not symbols:
+        return ""
+    return code_symbols.symbols_outline(symbols) + "\n"
+
+
 def _run_batch(
     input_dir: str,
     ocr: bool | None,
@@ -351,7 +374,7 @@ def _run_batch(
             out = default_output_path(src)
             content = extract_fallback(src)
             header = f"# Extracted: {os.path.basename(src)}\n\n> Extraction method: fallback\n\n"
-            atomic_write(out, header + content)
+            atomic_write(out, header + _symbols_section(src) + content)
             succeeded += 1
             print(f"  [{succeeded}] {src} -> {out} (method: fallback)")
         except Exception as e:
@@ -488,7 +511,7 @@ def main():
         content = extract_fallback(input_path)
         filename = os.path.basename(input_path)
         header = f"# Extracted: {filename}\n\n> Extraction method: fallback\n\n"
-        atomic_write(output_path, header + content)
+        atomic_write(output_path, header + _symbols_section(input_path) + content)
         print(f"Extracted {input_path} -> {output_path} (method: fallback)")
         return
 
