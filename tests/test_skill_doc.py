@@ -1,0 +1,40 @@
+#!/usr/bin/env python3
+"""Tests that llm-wiki/SKILL.md documents the shipped M1 capabilities (D-7 / AC-7)."""
+
+import os
+
+SKILL_PATH = os.path.join(
+    os.path.dirname(__file__), "..", "llm-wiki", "SKILL.md"
+)
+
+
+def _skill_text() -> str:
+    with open(SKILL_PATH, encoding="utf-8") as f:
+        return f.read()
+
+
+def test_skill_documents_m1_capabilities():
+    text = _skill_text()
+
+    # (i) Expanded native file-syntax support: source/code/config syntaxes beyond
+    # md/txt are ingested natively. Assert a couple of the newly-admitted
+    # extensions are named.
+    assert ".tsx" in text
+    assert ".toml" in text
+    assert ".sql" in text
+
+    # (i) Secret-skip guard: likely-secret files are skipped at ingest, with an
+    # --allow-secrets override and a scan-side skipped_secret bucket.
+    assert "--allow-secrets" in text
+    assert "skipped_secret" in text
+
+    # (ii) Directed / typed graph traversal on neighbors.
+    assert "--link-type" in text
+    assert "--direction" in text
+
+    # (iii) The CI drift step runs scan.py --json to detect source drift. Assert
+    # the example workflow filename (absent from SKILL.md before this section was
+    # added) so the check actually gates the CI-drift documentation — "scan.py"
+    # alone already appears in the pre-existing auto-ingest section.
+    assert "wiki-maintenance.yml" in text
+    assert "scan.py" in text

@@ -155,9 +155,11 @@ When the user provides source material (files, URLs, pasted text):
 ### Step 1: Accept and store the source
 
 - **Local files**: Place anywhere inside `raw/` (flat or subdirectories)
+- **Source, config, and markup files**: Most text-based syntaxes are ingested natively by `extract.py` (no MineRU needed) — source code (`.py`, `.ts`, `.tsx`, `.kt`, `.swift`, `.scala`, `.cs`, `.php`, `.sql`, `.proto`, `.vue`, `.css`/`.scss`, …), config/data (`.toml`, `.ini`, `.hcl`, `.tf`, …), and docs/markup (`.rst`, `.adoc`, `.tex`, `.mdx`, …). Code files become a language-tagged fenced block; text/markup files pass through verbatim. A file with an unlisted extension is also admitted natively when it *sniffs* as text (no NUL byte in its first 8192 bytes), so no plain-text source is routed to OCR or lost.
+- **Secret files**: Likely-secret files (`.env`/`.env.*`, private keys, `*.pem`/`*.key`/`*.p12`, `.npmrc`, `.netrc`, `credentials`, …) are **skipped** at ingest with a stderr warning so they never enter the searchable/embedded KB. Pass `--allow-secrets` to the single-file `extract.py` to override and ingest one deliberately; batch (directory) extraction always skips them.
 - **URLs**: Fetch and save as `raw/<domain>-<slug>.md` with `source_url` in frontmatter
 - **Pasted text**: Save to `raw/YYYY-MM-DD-<brief-slug>.md`
-- **Binary files** (PDF, DOCX, PPTX, XLSX, images, HTML): Extract first, then ingest the extracted markdown. Two approaches:
+- **Binary files** (PDF, DOCX, PPTX, XLSX, EPUB, images, HTML): These known formats bypass the text sniff and route to MineRU for structured extraction; ingest the resulting markdown. When the `mineru` CLI is absent, the single-file `extract.py` path degrades gracefully — a MineRU-preferred file that sniffs as text (e.g. HTML) is written as a native passthrough with a warning instead of failing. Two approaches:
 
   **MineRU extraction** (recommended for complex documents):
   ```bash
@@ -167,6 +169,7 @@ When the user provides source material (files, URLs, pasted text):
   python <skill-dir>/scripts/extract.py --fast <input-file>             # pipeline backend (CPU, faster)
   python <skill-dir>/scripts/extract.py --start 0 --end 10 <input-file> # page range only
   python <skill-dir>/scripts/extract.py <input-dir>                     # batch every file in dir (one mineru call)
+  python <skill-dir>/scripts/extract.py --allow-secrets <input-file>    # ingest a likely-secret file (default skips)
   ```
   Record `extraction_method` in manifest: `mineru +ocr`, `mineru +txt`, `mineru`, or `fallback`.
 
@@ -406,7 +409,7 @@ When the wiki is in scope, scan for changes and ingest automatically:
    ```bash
    python <skill-dir>/scripts/scan.py <vault-path> --json
    ```
-   Detects: new files not in manifest, modified sources (hash mismatch), failed extractions (extracted file missing), low-quality extractions (<1% size ratio or <50 bytes).
+   Detects: new files not in manifest, modified sources (hash mismatch — including changed **native** source files, now named in the `modified` bucket), failed extractions (extracted file missing), low-quality extractions (<1% size ratio or <50 bytes). Likely-secret files (`.env`, keys, credentials) are excluded from the actionable buckets and the `raw_tree_hash`, and reported separately in an informational `skipped_secret` array.
 
    The report also carries a `no_op` field (and an `update_marker` sub-object) computed from `<vault>/.last-update.json`. `no_op: true` means the `raw/` tree is byte-for-byte unchanged since the last committed ingest (see `--commit-state` below) — the agent may skip re-ingest. `no_op: false` means the `raw/` tree changed since the last committed ingest (or no marker exists yet). The `no_op` signal is authoritative for "did raw/ change": if the per-file buckets are all empty but `no_op` is `false`, a raw change slipped past per-file detection (e.g. a modified native source the manifest doesn't hash) — treat it as a real change and investigate, do not skip. `no_op` never changes the exit code and never suppresses the buckets: `failed`/`low_quality` extracted-side findings are still reported on a `no_op: true` vault.
 
@@ -431,6 +434,8 @@ python <skill-dir>/scripts/scan.py <vault-path> --watch 300 --auto-extract # sca
 ```
 
 Run in a terminal tab or cron job. Logs changes for the next conversation's auto-ingest.
+
+For scheduled CI, the example workflow `examples/wiki-maintenance.yml` runs `scan.py --json` (guarded on a present `raw/`) alongside the link/footnote checks and opens a drift issue when `no_op` is false or any of `new`/`modified`/`failed`/`low_quality` is non-empty — so source drift (new or changed code/docs) is caught, not just link problems.
 
 ### Cascading updates (diff-based re-ingestion)
 
@@ -547,6 +552,8 @@ Analyze the wiki's link structure. Requires `pip install networkx` (degrades gra
 
 ```bash
 python <skill-dir>/scripts/graph.py <vault-path> neighbors <slug> --depth 2
+python <skill-dir>/scripts/graph.py <vault-path> neighbors <slug> --direction out --link-type depends_on   # what <slug> depends on
+python <skill-dir>/scripts/graph.py <vault-path> neighbors <slug> --direction in  --link-type depends_on   # what depends on <slug> (impact)
 python <skill-dir>/scripts/graph.py <vault-path> path <from> <to>
 python <skill-dir>/scripts/graph.py <vault-path> centrality --metric pagerank --limit 20
 python <skill-dir>/scripts/graph.py <vault-path> communities
@@ -555,6 +562,8 @@ python <skill-dir>/scripts/graph.py <vault-path> stats
 ```
 
 All commands support `--format json` for structured output.
+
+`neighbors` accepts `--direction {out,in,both}` (default `both` = undirected) and `--link-type <comma-list>` (default: all edge types) to express directed, typed traversals — `--direction in --link-type depends_on` answers "what depends on this page" (impact analysis); `--direction out` answers "what this page depends on". With no filters, output is identical to the plain undirected search.
 
 ### Query Expansion
 
