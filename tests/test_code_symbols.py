@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Tests for code_symbols.py deterministic symbol extraction and outline."""
 
+import json
 import os
 import sys
 
@@ -311,3 +312,95 @@ def test_parse_once(tmp_path, monkeypatch):
     code_symbols.extract_symbols(str(src))
 
     assert counter[0] == 1
+
+
+def test_pagerank_scipy_free():
+    # Out-edges point referencer -> definer, so A <- B, A <- C, B <- C means:
+    # B -> A, C -> A, C -> B. A is referenced by B and C, B by C, C by nobody;
+    # A is a dangling node (references nothing) so its mass must be redistributed.
+    adjacency = {
+        "A": [],
+        "B": ["A"],
+        "C": ["A", "B"],
+    }
+
+    scores = code_symbols.pagerank(adjacency)
+
+    assert set(scores) == {"A", "B", "C"}
+    assert all(v > 0 for v in scores.values())
+    # Dangling mass handled -> a proper distribution summing to 1.0.
+    assert abs(sum(scores.values()) - 1.0) < 1e-9
+    # A (most-referenced) ranks highest; the full order is A > B > C.
+    assert scores["A"] == max(scores.values())
+    assert scores["A"] > scores["B"] > scores["C"]
+
+
+def _write_repomap_fixture(root):
+    (root / "a.py").write_text("def helper():\n    return 1\n", encoding="utf-8")
+    (root / "b.py").write_text(
+        "from a import helper\n\ndef use():\n    return helper()\n",
+        encoding="utf-8",
+    )
+    (root / "c.py").write_text("x = 1\n", encoding="utf-8")
+
+
+@pytest.mark.requires_tree_sitter
+def test_build_repomap_graph(tmp_path):
+    _write_repomap_fixture(tmp_path)
+
+    repomap = code_symbols.build_repomap(str(tmp_path))
+
+    # b.py calls helper(), a.py defines it -> edge b.py -> a.py.
+    assert ("b.py", "a.py") in repomap["edges"]
+    assert set(repomap["ranks"]) == {"a.py", "b.py", "c.py"}
+    assert all(v > 0 for v in repomap["ranks"].values())
+    assert abs(sum(repomap["ranks"].values()) - 1.0) < 1e-9
+    # a.py (a referenced definer) outranks the isolated c.py.
+    assert repomap["ranks"]["a.py"] > repomap["ranks"]["c.py"]
+
+
+@pytest.mark.requires_tree_sitter
+def test_repomap_cli_json(tmp_path, capsys):
+    _write_repomap_fixture(tmp_path)
+
+    code_symbols.main([str(tmp_path), "repomap", "--json"])
+    data = json.loads(capsys.readouterr().out)
+
+    edges = {(e["from"], e["to"]) for e in data["edges"]}
+    assert ("b.py", "a.py") in edges
+
+    ranked_files = [r["file"] for r in data["ranked"]]
+    assert set(ranked_files) == {"a.py", "b.py", "c.py"}
+
+    rank_of = {r["file"]: r["rank"] for r in data["ranked"]}
+    assert rank_of["a.py"] > rank_of["c.py"]
+
+
+@pytest.mark.requires_tree_sitter
+def test_repomap_parses_each_file_once(tmp_path, monkeypatch):
+    _write_repomap_fixture(tmp_path)
+
+    counter = [0]
+    real_get_parser = code_symbols.get_parser
+
+    class _CountingParser:
+        def __init__(self, real):
+            self._real = real
+
+        def parse(self, *args, **kwargs):
+            counter[0] += 1
+            return self._real.parse(*args, **kwargs)
+
+        def __getattr__(self, name):
+            return getattr(self._real, name)
+
+    def counting_get_parser(lang):
+        return _CountingParser(real_get_parser(lang))
+
+    monkeypatch.setattr(code_symbols, "get_parser", counting_get_parser)
+
+    code_symbols.build_repomap(str(tmp_path))
+
+    # 3 source files, each parsed exactly once (def AND ref queries share one tree).
+    assert counter[0] <= 3
+    assert counter[0] == 3

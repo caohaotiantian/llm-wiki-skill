@@ -13,6 +13,8 @@ Usage (as a library):
     section = symbols_outline(symbols)
 """
 
+import argparse
+import json
 import os
 from dataclasses import dataclass
 
@@ -140,6 +142,23 @@ LANGUAGE_QUERIES = {
     """,
 }
 
+# Minimal hand-written reference queries per language. Each captures the callee
+# identifier of a call site as @ref; the repo map links a file referencing name n
+# to the file(s) defining n. These are name-based/approximate (Aider's own
+# approach) — precise cross-file resolution is a later milestone.
+REFERENCE_QUERIES = {
+    "python": "(call function: (identifier) @ref)",
+    "javascript": "(call_expression function: (identifier) @ref)",
+    "typescript": "(call_expression function: (identifier) @ref)",
+    "tsx": "(call_expression function: (identifier) @ref)",
+    "go": "(call_expression function: (identifier) @ref)",
+    "rust": "(call_expression function: (identifier) @ref)",
+    "java": "(method_invocation name: (identifier) @ref)",
+    "ruby": "(call method: (identifier) @ref)",
+    "c": "(call_expression function: (identifier) @ref)",
+    "cpp": "(call_expression function: (identifier) @ref)",
+}
+
 # Node types that mark a class-like scope. A captured @function whose nearest
 # enclosing scope is one of these is a method rather than a free function.
 CLASS_ANCESTOR_TYPES = {
@@ -182,6 +201,7 @@ FUNCTION_SCOPE_TYPES = {
 
 _language_cache = {}
 _query_cache = {}
+_ref_query_cache = {}
 
 
 def _require_tree_sitter() -> None:
@@ -200,6 +220,16 @@ def _get_query(language_name: str):
             _language_cache[language_name], LANGUAGE_QUERIES[language_name]
         )
     return _query_cache[language_name]
+
+
+def _get_ref_query(language_name: str):
+    if language_name not in _ref_query_cache:
+        if language_name not in _language_cache:
+            _language_cache[language_name] = get_language(language_name)
+        _ref_query_cache[language_name] = _ts.Query(
+            _language_cache[language_name], REFERENCE_QUERIES[language_name]
+        )
+    return _ref_query_cache[language_name]
 
 
 def _normalize_import_name(text: str) -> str:
@@ -286,3 +316,179 @@ def symbols_outline(symbols: list[Symbol]) -> str:
     for symbol in ordered:
         lines.append(f"- {symbol.name} ({symbol.kind}, line {symbol.line})")
     return "\n".join(lines) + "\n"
+
+
+def _definition_names(captures) -> set[str]:
+    """Names a file defines (functions, classes, methods; imports are not definers)."""
+    names = set()
+    for capture_name, nodes in captures.items():
+        if capture_name == "import":
+            continue
+        for node in nodes:
+            names.add(node.text.decode("utf-8", errors="replace"))
+    return names
+
+
+def _reference_names(captures) -> set[str]:
+    """Names a file references (callee identifiers captured as @ref)."""
+    names = set()
+    for nodes in captures.values():
+        for node in nodes:
+            names.add(node.text.decode("utf-8", errors="replace"))
+    return names
+
+
+def _iter_source_files(directory: str):
+    """Yield ``(full_path, rel_path, language_name)`` for supported source files.
+
+    Hidden files and directories are skipped; a file whose extension has no M2
+    definition or reference query is ignored (it ingests as M1 text elsewhere).
+    """
+    for root, dirs, names in os.walk(directory):
+        dirs[:] = sorted(d for d in dirs if not d.startswith("."))
+        for name in sorted(names):
+            if name.startswith("."):
+                continue
+            ext = os.path.splitext(name)[1].lower()
+            language_name = EXT_TO_LANG.get(ext)
+            if (
+                language_name is None
+                or language_name not in LANGUAGE_QUERIES
+                or language_name not in REFERENCE_QUERIES
+            ):
+                continue
+            full = os.path.join(root, name)
+            yield full, os.path.relpath(full, directory), language_name
+
+
+def pagerank(adjacency, damping: float = 0.85, max_iters: int = 100, tol: float = 1e-9):
+    """Rank nodes by a scipy-free power-iteration PageRank.
+
+    ``adjacency`` maps each node to the nodes it points to (out-edges); in the repo
+    map an edge runs from a referencing file to a defining file, so a much-referenced
+    definer accumulates rank. Dangling nodes (no out-edges) have their mass
+    redistributed uniformly each iteration and the vector is renormalized, so the
+    returned scores form a distribution summing to 1.0. Returns ``{node: score}``.
+    """
+    nodes = set(adjacency)
+    for targets in adjacency.values():
+        nodes.update(targets)
+    nodes = sorted(nodes)
+    n = len(nodes)
+    if n == 0:
+        return {}
+
+    rank = {node: 1.0 / n for node in nodes}
+    teleport = (1.0 - damping) / n
+    for _ in range(max_iters):
+        dangling = sum(rank[node] for node in nodes if not adjacency.get(node))
+        base = teleport + damping * dangling / n
+        new_rank = {node: base for node in nodes}
+        for node in nodes:
+            targets = adjacency.get(node)
+            if not targets:
+                continue
+            share = damping * rank[node] / len(targets)
+            for target in targets:
+                new_rank[target] += share
+        total = sum(new_rank.values())
+        if total:
+            new_rank = {node: score / total for node, score in new_rank.items()}
+        delta = sum(abs(new_rank[node] - rank[node]) for node in nodes)
+        rank = new_rank
+        if delta < tol:
+            break
+    return rank
+
+
+def build_repomap(directory: str) -> dict:
+    """Build a name-based def/ref graph over ``directory`` and rank files by PageRank.
+
+    Each source file is parsed exactly once; the definition and reference queries
+    run on that single cached tree. A file referencing name ``n`` links to every
+    other file defining ``n`` (self-references are not edges). Returns a dict with
+    ``files`` (sorted), ``ranks`` (file -> score), and ``edges`` (sorted unique
+    ``(referencer, definer)`` tuples). Raises ``CodeSymbolsUnavailable`` when the
+    optional tree-sitter dependency is absent.
+    """
+    _require_tree_sitter()
+
+    file_defs: dict[str, set[str]] = {}
+    file_refs: dict[str, set[str]] = {}
+    for full, rel, language_name in _iter_source_files(directory):
+        with open(full, "rb") as f:
+            source = f.read()
+        parser = get_parser(language_name)
+        root = parser.parse(source).root_node
+        def_captures = _ts.QueryCursor(_get_query(language_name)).captures(root)
+        ref_captures = _ts.QueryCursor(_get_ref_query(language_name)).captures(root)
+        file_defs[rel] = _definition_names(def_captures)
+        file_refs[rel] = _reference_names(ref_captures)
+
+    definers: dict[str, set[str]] = {}
+    for rel, names in file_defs.items():
+        for name in names:
+            definers.setdefault(name, set()).add(rel)
+
+    files = sorted(file_defs)
+    adjacency: dict[str, list[str]] = {rel: [] for rel in files}
+    edge_set = set()
+    for rel in files:
+        for name in file_refs.get(rel, ()):
+            for definer in definers.get(name, ()):
+                if definer != rel:
+                    edge_set.add((rel, definer))
+    for src, dst in edge_set:
+        adjacency[src].append(dst)
+    for rel in adjacency:
+        adjacency[rel].sort()
+
+    return {
+        "files": files,
+        "ranks": pagerank(adjacency),
+        "edges": sorted(edge_set),
+    }
+
+
+def _repomap_ranked(repomap: dict):
+    """Return ``(file, score)`` pairs sorted by descending score, then file name."""
+    return sorted(repomap["ranks"].items(), key=lambda kv: (-kv[1], kv[0]))
+
+
+def _repomap_json(repomap: dict) -> str:
+    payload = {
+        "ranked": [{"file": f, "rank": score} for f, score in _repomap_ranked(repomap)],
+        "edges": [{"from": src, "to": dst} for src, dst in repomap["edges"]],
+    }
+    return json.dumps(payload, indent=2)
+
+
+def _repomap_table(repomap: dict) -> str:
+    lines = ["## Repo Map", "", "| Rank | File | Score |", "| --- | --- | --- |"]
+    for position, (file, score) in enumerate(_repomap_ranked(repomap), start=1):
+        lines.append(f"| {position} | {file} | {score:.4f} |")
+    return "\n".join(lines)
+
+
+def main(argv=None):
+    parser = argparse.ArgumentParser(
+        description="Code symbol tools: build a ranked repo map over a source tree."
+    )
+    parser.add_argument("directory", help="Directory to scan for source files")
+    parser.add_argument("command", choices=["repomap"], help="Operation to run")
+    parser.add_argument(
+        "--json",
+        action="store_true",
+        help="Emit JSON (ranked files + edges) instead of a markdown table",
+    )
+    args = parser.parse_args(argv)
+
+    repomap = build_repomap(args.directory)
+    if args.json:
+        print(_repomap_json(repomap))
+    else:
+        print(_repomap_table(repomap))
+
+
+if __name__ == "__main__":
+    main()
