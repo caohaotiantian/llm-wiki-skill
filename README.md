@@ -57,8 +57,9 @@ my-wiki/
 - **Obsidian-native** — Uses wikilinks, callouts, embeds, frontmatter, tags, and Graph View
 - **Scaling guidance** — Strategies for 100+ sources / 500+ pages (index splitting, targeted lint, log rotation)
 - **Session scoping** — Prevents infinite reprocessing loops across conversations
+- **Universal source ingest** — Read code, config, and markup in any common syntax (`.py`, `.ts/.tsx`, `.go`, `.rs`, `.java`, `.sql`, `.toml`, `.proto`, `.vue`, `.rst`, …) natively — no extraction tool required. Any text file is admitted; likely-secret files (`.env`, private keys, credentials) are skipped with a warning
 - **Optional MineRU integration** — Extract text from PDFs, DOCX, images, and more. Auto-detects OCR; `--ocr` / `--no-ocr` overrides, `--fast` CPU pipeline backend, `--start`/`--end` for page ranges
-- **Periodic scanning** — Detect new, failed, or low-quality extractions; retry automatically
+- **Periodic scanning** — Detect new, failed, low-quality, or changed sources; retry automatically
 - **Link validation** — Detects alias mismatches (`[[alias]]` that should be `[[filename|alias]]`) and missing link targets. Auto-fix rewrites aliases to correct pipe syntax, preserving display text and heading anchors. Runs as post-ingest validation and during lint.
 - **Compiled-truth + timeline page model** — Each page separates rewritable synthesis (compiled truth) from an append-only evidence trail (timeline), preventing knowledge drift over time
 - **Typed links** — Frontmatter `links:` with semantic types (`references`, `contradicts`, `depends_on`, `supersedes`, `authored_by`, `works_at`, `mentions`) for graph queries
