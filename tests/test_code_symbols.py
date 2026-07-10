@@ -3,6 +3,7 @@
 
 import json
 import os
+import shutil
 import sys
 
 import pytest
@@ -663,3 +664,231 @@ def test_repomap_unchanged(tmp_path, capsys):
         ],
         "edges": [],
     }
+
+
+def _write_chain_repo(root):
+    # a <- b <- c : c depends_on b depends_on a (b imports+calls a, c imports+calls b).
+    (root / "a.py").write_text("def fa():\n    return 1\n", encoding="utf-8")
+    (root / "b.py").write_text(
+        "from a import fa\n\n\ndef fb():\n    return fa()\n", encoding="utf-8"
+    )
+    (root / "c.py").write_text(
+        "from b import fb\n\n\ndef fc():\n    return fb()\n", encoding="utf-8"
+    )
+
+
+@pytest.mark.requires_tree_sitter
+def test_impact_reverse_closure(tmp_path):
+    _write_chain_repo(tmp_path)
+
+    result = code_symbols.impact(str(tmp_path), ["a.py"])
+
+    impacted = {i["file"] for i in result["impacted"]}
+    # b.py depends on a.py directly; c.py depends on b.py -> transitively on a.py.
+    assert impacted == {"b.py", "c.py"}
+    paths = {i["file"]: i["path"] for i in result["impacted"]}
+    # Each impacted file carries its shortest path back to the changed file a.py.
+    assert paths["b.py"] == ["b.py", "a.py"]
+    assert paths["c.py"] == ["c.py", "b.py", "a.py"]
+
+    # c.py is a leaf in the reverse-dependency graph: nothing depends on it.
+    leaf = code_symbols.impact(str(tmp_path), ["c.py"])
+    assert leaf["impacted"] == []
+
+
+@pytest.mark.requires_tree_sitter
+def test_impact_since_path_normalization(tmp_path):
+    if shutil.which("git") is None:
+        pytest.skip("git binary not available")
+    import subprocess
+
+    git_root = tmp_path / "repo"
+    subdir = git_root / "pkg"
+    subdir.mkdir(parents=True)
+    _write_chain_repo(subdir)
+
+    env = {
+        **os.environ,
+        "GIT_AUTHOR_NAME": "t", "GIT_AUTHOR_EMAIL": "t@t",
+        "GIT_COMMITTER_NAME": "t", "GIT_COMMITTER_EMAIL": "t@t",
+    }
+    subprocess.run(["git", "-C", str(git_root), "init"], check=True, capture_output=True)
+    subprocess.run(["git", "-C", str(git_root), "add", "-A"], check=True, capture_output=True)
+    subprocess.run(["git", "-C", str(git_root), "commit", "-m", "init"], check=True,
+                   capture_output=True, env=env)
+    head = subprocess.run(
+        ["git", "-C", str(git_root), "rev-parse", "HEAD"],
+        check=True, capture_output=True, text=True,
+    ).stdout.strip()
+
+    # The vault for M4 is `dir` (the subdir), so the marker lives at <subdir>/.last-update.json.
+    (subdir / ".last-update.json").write_text(
+        json.dumps({"raw_tree_hash": "x", "git_head": head, "updated_at": "t"}),
+        encoding="utf-8",
+    )
+
+    # Change a.py under the subdir and commit; git diff lists it git-root-relative as pkg/a.py.
+    (subdir / "a.py").write_text("def fa():\n    return 99\n", encoding="utf-8")
+    subprocess.run(["git", "-C", str(git_root), "add", "-A"], check=True, capture_output=True)
+    subprocess.run(["git", "-C", str(git_root), "commit", "-m", "change a"], check=True,
+                   capture_output=True, env=env)
+
+    result = code_symbols.impact(str(subdir), since=True)
+
+    # The path spaces are reconciled: git's pkg/a.py normalizes to the dir-relative key a.py
+    # (the out-of-graph pkg/.last-update.json is dropped), so the join actually happens.
+    assert result["changed"] == ["a.py"]
+    impacted = {i["file"] for i in result["impacted"]}
+    assert impacted == {"b.py", "c.py"}
+
+
+@pytest.mark.requires_tree_sitter
+def test_impact_since_symlinked_dir(tmp_path):
+    # Regression: when `dir` is reached through a symlink, --since must still join.
+    # git rev-parse --show-toplevel returns a realpath, so `dir` must be canonicalized
+    # the same way; otherwise the prefix is garbage and --since silently returns {}
+    # (the K5 silent-empty failure). pytest's tmp_path is pre-resolved, so this test
+    # deliberately introduces a symlink whose path != its realpath.
+    if shutil.which("git") is None:
+        pytest.skip("git binary not available")
+    import subprocess
+
+    git_root = tmp_path / "repo"
+    subdir = git_root / "pkg"
+    subdir.mkdir(parents=True)
+    _write_chain_repo(subdir)
+    env = {
+        **os.environ,
+        "GIT_AUTHOR_NAME": "t", "GIT_AUTHOR_EMAIL": "t@t",
+        "GIT_COMMITTER_NAME": "t", "GIT_COMMITTER_EMAIL": "t@t",
+    }
+    subprocess.run(["git", "-C", str(git_root), "init"], check=True, capture_output=True)
+    subprocess.run(["git", "-C", str(git_root), "add", "-A"], check=True, capture_output=True)
+    subprocess.run(["git", "-C", str(git_root), "commit", "-m", "init"], check=True,
+                   capture_output=True, env=env)
+    head = subprocess.run(["git", "-C", str(git_root), "rev-parse", "HEAD"],
+                          check=True, capture_output=True, text=True).stdout.strip()
+    (subdir / ".last-update.json").write_text(
+        json.dumps({"git_head": head}), encoding="utf-8")
+    (subdir / "a.py").write_text("def fa():\n    return 99\n", encoding="utf-8")
+    subprocess.run(["git", "-C", str(git_root), "add", "-A"], check=True, capture_output=True)
+    subprocess.run(["git", "-C", str(git_root), "commit", "-m", "change a"], check=True,
+                   capture_output=True, env=env)
+
+    link = tmp_path / "linkpkg"
+    link.symlink_to(subdir)
+    assert os.path.realpath(str(link)) != str(link)  # the masking condition is present
+
+    result = code_symbols.impact(str(link), since=True)
+    assert result["changed"] == ["a.py"]
+    assert {i["file"] for i in result["impacted"]} == {"b.py", "c.py"}
+
+
+def test_impact_cli_requires_changed_or_since(tmp_path):
+    # `impact` with neither --changed nor --since errors (not a silent empty result);
+    # passing both is rejected (ambiguous). parser.error raises SystemExit before any
+    # graph build, so no tree-sitter is needed.
+    with pytest.raises(SystemExit):
+        code_symbols.main([str(tmp_path), "impact"])
+    with pytest.raises(SystemExit):
+        code_symbols.main([str(tmp_path), "impact", "--changed", "a.py", "--since"])
+
+
+@pytest.mark.requires_tree_sitter
+def test_impact_both_args_raises(tmp_path):
+    # The library-level equivalent of the CLI guard: passing both is ambiguous.
+    (tmp_path / "a.py").write_text("def f():\n    return 1\n", encoding="utf-8")
+    with pytest.raises(ValueError):
+        code_symbols.impact(str(tmp_path), changed_files=["a.py"], since=True)
+
+
+@pytest.mark.requires_tree_sitter
+def test_impact_since_nonascii_filename(tmp_path):
+    # Regression: git diff C-quotes non-ASCII paths under the default core.quotepath;
+    # --since must still pick up a changed `café.py` (via -z), not silently drop it.
+    if shutil.which("git") is None:
+        pytest.skip("git binary not available")
+    import subprocess
+
+    root = tmp_path / "repo"
+    root.mkdir()
+    (root / "café.py").write_text("def f():\n    return 1\n", encoding="utf-8")
+    (root / "b.py").write_text("import os\nos.getcwd()\n", encoding="utf-8")
+    env = {
+        **os.environ,
+        "GIT_AUTHOR_NAME": "t", "GIT_AUTHOR_EMAIL": "t@t",
+        "GIT_COMMITTER_NAME": "t", "GIT_COMMITTER_EMAIL": "t@t",
+    }
+
+    def git(*a):
+        subprocess.run(["git", "-C", str(root), *a], check=True, capture_output=True, env=env)
+
+    git("init")
+    git("add", "-A")
+    git("commit", "-m", "init")
+    head = subprocess.run(
+        ["git", "-C", str(root), "rev-parse", "HEAD"],
+        check=True, capture_output=True, text=True,
+    ).stdout.strip()
+    (root / ".last-update.json").write_text(json.dumps({"git_head": head}), encoding="utf-8")
+    (root / "café.py").write_text("def f():\n    return 2\n", encoding="utf-8")
+    git("add", "-A")
+    git("commit", "-m", "change café")
+
+    result = code_symbols.impact(str(root), since=True)
+    # The non-ASCII changed path normalizes to the graph key and is not dropped.
+    assert "café.py" in result["changed"]
+
+
+@pytest.mark.requires_tree_sitter
+def test_codegraph_impact_cli_json(tmp_path, capsys):
+    _write_chain_repo(tmp_path)
+
+    code_symbols.main([str(tmp_path), "codegraph", "--json"])
+    graph = json.loads(capsys.readouterr().out)
+
+    edges = {
+        (e["from"], e["to"], e["kind"], e["resolution"]) for e in graph["edges"]
+    }
+    # b.py depends_on a.py, resolved through the import binding.
+    assert ("b.py", "a.py", "depends_on", "resolved") in edges
+    assert "resolution_rate" in graph
+    assert graph["resolved_edges"] >= 1
+
+    code_symbols.main([str(tmp_path), "impact", "--changed", "a.py", "--json"])
+    result = json.loads(capsys.readouterr().out)
+
+    impacted = {i["file"] for i in result["impacted"]}
+    # a.py's dependents surface: b.py directly, c.py transitively.
+    assert impacted == {"b.py", "c.py"}
+    paths = {i["file"]: i["path"] for i in result["impacted"]}
+    assert paths["b.py"] == ["b.py", "a.py"]
+
+
+def test_codegraph_degrade_and_robust(tmp_path, monkeypatch):
+    real_available = code_symbols.TREE_SITTER_AVAILABLE
+
+    (tmp_path / "a.py").write_text("def fa():\n    return 1\n", encoding="utf-8")
+
+    # Forced tree-sitter absence: both entry points raise the clean sentinel, no crash.
+    monkeypatch.setattr(code_symbols, "TREE_SITTER_AVAILABLE", False)
+    with pytest.raises(code_symbols.CodeSymbolsUnavailable):
+        code_symbols.build_codegraph(str(tmp_path))
+    with pytest.raises(code_symbols.CodeSymbolsUnavailable):
+        code_symbols.impact(str(tmp_path), ["a.py"])
+
+    if not real_available:
+        return
+
+    # With tree-sitter present: a syntax-error file and an unsupported-language file
+    # in the repo are skipped, not crashed.
+    monkeypatch.setattr(code_symbols, "TREE_SITTER_AVAILABLE", True)
+    (tmp_path / "broken.py").write_text("def (:\n", encoding="utf-8")
+    (tmp_path / "notes.txt").write_text("just prose, not code\n", encoding="utf-8")
+
+    graph = code_symbols.build_codegraph(str(tmp_path))
+    assert "a.py" in graph["files"]
+    assert "notes.txt" not in graph["files"]
+
+    result = code_symbols.impact(str(tmp_path), ["a.py"])
+    assert isinstance(result["impacted"], list)

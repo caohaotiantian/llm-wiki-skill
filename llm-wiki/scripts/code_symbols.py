@@ -16,6 +16,8 @@ Usage (as a library):
 import argparse
 import json
 import os
+import subprocess
+from collections import deque
 from dataclasses import dataclass
 
 try:
@@ -848,6 +850,133 @@ def build_codegraph(directory: str) -> dict:
     }
 
 
+def _git_capture(directory: str, args) -> str | None:
+    """Run ``git -C <directory> <args>``; return stdout, or None if git/repo absent.
+
+    Git-optional (mirrors ``scan.py``'s ``_git_head``): a missing binary, timeout or
+    non-zero exit degrades to ``None`` rather than raising, so ``--since`` never hard-
+    depends on git.
+    """
+    try:
+        result = subprocess.run(
+            ["git", "-C", str(directory), *args],
+            capture_output=True, text=True, timeout=5,
+            encoding="utf-8", errors="surrogateescape",
+        )
+    except (FileNotFoundError, subprocess.TimeoutExpired, OSError):
+        return None
+    if result.returncode != 0:
+        return None
+    return result.stdout
+
+
+def _read_git_head(directory: str) -> str | None:
+    """Return the ``git_head`` recorded in ``<directory>/.last-update.json``, or None."""
+    marker_path = os.path.join(directory, ".last-update.json")
+    try:
+        with open(marker_path, encoding="utf-8") as f:
+            marker = json.load(f)
+    except (OSError, json.JSONDecodeError):
+        return None
+    return marker.get("git_head")
+
+
+def _since_changed_files(directory: str, graph_files: set[str]) -> list[str]:
+    """Derive the ``dir``-relative changed set for ``--since`` from git + the marker.
+
+    Reads ``git_head`` from ``<directory>/.last-update.json``, diffs it against ``HEAD``
+    (``git diff --name-only`` emits git-root-relative paths), discovers the git root via
+    ``rev-parse --show-toplevel`` to compute the ``dir``-relative prefix, strips it from
+    each diff path, drops changes outside ``directory``, and intersects with the graph's
+    ``dir``-relative keys. Reconciles the two path spaces instead of assuming they
+    coincide. Missing marker/git/root degrades to an empty set.
+    """
+    git_head = _read_git_head(directory)
+    if not git_head:
+        return []
+    toplevel = _git_capture(directory, ["rev-parse", "--show-toplevel"])
+    if toplevel is None:
+        return []
+    git_root = toplevel.strip()
+    # -z: NUL-separate paths and disable core.quotepath, so non-ASCII / newline-bearing
+    # filenames are emitted verbatim rather than C-quoted (which would fail the prefix
+    # match below and silently drop the change).
+    diff = _git_capture(directory, ["diff", "-z", "--name-only", git_head, "HEAD"])
+    if diff is None:
+        return []
+
+    # git rev-parse --show-toplevel returns a realpath-canonicalized root, so the
+    # directory must be canonicalized the same way before computing the prefix —
+    # otherwise a symlinked component (e.g. macOS /tmp -> /private/tmp) yields a
+    # garbage prefix and every diff path is silently dropped.
+    prefix = os.path.relpath(os.path.realpath(directory), os.path.realpath(git_root))
+    changed: set[str] = set()
+    for path in diff.split("\x00"):
+        if not path:
+            continue
+        norm = os.path.normpath(path)
+        if prefix == ".":
+            rel = norm
+        elif norm == prefix or not norm.startswith(prefix + os.sep):
+            continue  # the dir node itself, or a change outside dir
+        else:
+            rel = norm[len(prefix) + 1:]
+        if rel in graph_files:
+            changed.add(rel)
+    return sorted(changed)
+
+
+def impact(directory: str, changed_files=None, since: bool = False) -> dict:
+    """Return the files that transitively depend on any changed file in ``directory``.
+
+    Builds the typed code graph, derives a reverse adjacency from its ``depends_on``
+    edges, and BFS-closes from the changed set — so each impacted file is reported with
+    its shortest path back to a changed file (``[impacted, …, changed]``). The changed
+    set is either ``changed_files`` (``dir``-relative keys) or, when ``since`` is set,
+    derived from ``<directory>/.last-update.json`` ``git_head`` via ``git diff``
+    (path-normalized to the graph keys). Only changed files present in the graph seed the
+    traversal. Returns a dict with the in-graph ``changed`` set and a sorted ``impacted``
+    list of ``{file, path}``. Raises ``CodeSymbolsUnavailable`` when the optional
+    tree-sitter dependency is absent.
+    """
+    _require_tree_sitter()
+    if since and changed_files:
+        raise ValueError("impact: pass either changed_files or since=True, not both")
+
+    graph = build_codegraph(directory)
+    graph_files = set(graph["files"])
+
+    if since:
+        changed = _since_changed_files(directory, graph_files)
+    else:
+        changed = sorted({f for f in (changed_files or []) if f in graph_files})
+
+    reverse_adj: dict[str, set[str]] = {}
+    for src, dst, kind, _res in graph["edges"]:
+        if kind == "depends_on":
+            reverse_adj.setdefault(dst, set()).add(src)
+
+    changed_set = set(changed)
+    paths: dict[str, list[str]] = {node: [node] for node in changed_set}
+    queue = deque(sorted(changed_set))
+    while queue:
+        node = queue.popleft()
+        for dependent in sorted(reverse_adj.get(node, ())):
+            if dependent not in paths:
+                paths[dependent] = [dependent] + paths[node]
+                queue.append(dependent)
+
+    impacted = sorted(
+        (
+            {"file": node, "path": path}
+            for node, path in paths.items()
+            if node not in changed_set
+        ),
+        key=lambda item: item["file"],
+    )
+    return {"changed": changed, "impacted": impacted}
+
+
 def _repomap_ranked(repomap: dict):
     """Return ``(file, score)`` pairs sorted by descending score, then file name."""
     return sorted(repomap["ranks"].items(), key=lambda kv: (-kv[1], kv[0]))
@@ -868,24 +997,94 @@ def _repomap_table(repomap: dict) -> str:
     return "\n".join(lines)
 
 
+def _codegraph_json(graph: dict) -> str:
+    payload = {
+        "files": graph["files"],
+        "edges": [
+            {"from": src, "to": dst, "kind": kind, "resolution": res}
+            for src, dst, kind, res in graph["edges"]
+        ],
+        "resolved_edges": graph["resolved_edges"],
+        "name_based_edges": graph["name_based_edges"],
+        "resolution_rate": graph["resolution_rate"],
+    }
+    return json.dumps(payload, indent=2)
+
+
+def _codegraph_table(graph: dict) -> str:
+    lines = [
+        "## Code Graph",
+        "",
+        "| From | To | Kind | Resolution |",
+        "| --- | --- | --- | --- |",
+    ]
+    for src, dst, kind, res in graph["edges"]:
+        lines.append(f"| {src} | {dst} | {kind} | {res} |")
+    lines.append("")
+    lines.append(
+        f"resolved: {graph['resolved_edges']}, name-based: {graph['name_based_edges']}, "
+        f"resolution rate: {graph['resolution_rate']:.2%}"
+    )
+    return "\n".join(lines)
+
+
+def _impact_json(result: dict) -> str:
+    payload = {
+        "changed": result["changed"],
+        "impacted": [
+            {"file": item["file"], "path": item["path"]} for item in result["impacted"]
+        ],
+    }
+    return json.dumps(payload, indent=2)
+
+
+def _impact_table(result: dict) -> str:
+    lines = ["## Impact", "", "| Impacted | Path |", "| --- | --- |"]
+    for item in result["impacted"]:
+        lines.append(f"| {item['file']} | {' <- '.join(item['path'])} |")
+    return "\n".join(lines)
+
+
 def main(argv=None):
     parser = argparse.ArgumentParser(
-        description="Code symbol tools: build a ranked repo map over a source tree."
+        description="Code symbol tools: ranked repo map, import-aware code graph, "
+        "and change-impact over a source tree."
     )
     parser.add_argument("directory", help="Directory to scan for source files")
-    parser.add_argument("command", choices=["repomap"], help="Operation to run")
+    parser.add_argument(
+        "command", choices=["repomap", "codegraph", "impact"], help="Operation to run"
+    )
     parser.add_argument(
         "--json",
         action="store_true",
-        help="Emit JSON (ranked files + edges) instead of a markdown table",
+        help="Emit JSON instead of a markdown table",
+    )
+    parser.add_argument(
+        "--changed",
+        nargs="+",
+        metavar="FILE",
+        help="(impact) directory-relative changed files to trace impact from",
+    )
+    parser.add_argument(
+        "--since",
+        action="store_true",
+        help="(impact) derive changed files from <dir>/.last-update.json git_head via git diff",
     )
     args = parser.parse_args(argv)
 
-    repomap = build_repomap(args.directory)
-    if args.json:
-        print(_repomap_json(repomap))
+    if args.command == "repomap":
+        repomap = build_repomap(args.directory)
+        print(_repomap_json(repomap) if args.json else _repomap_table(repomap))
+    elif args.command == "codegraph":
+        graph = build_codegraph(args.directory)
+        print(_codegraph_json(graph) if args.json else _codegraph_table(graph))
     else:
-        print(_repomap_table(repomap))
+        if args.changed and args.since:
+            parser.error("impact: pass either --changed FILE... or --since, not both")
+        if not args.changed and not args.since:
+            parser.error("impact requires --changed FILE... or --since")
+        result = impact(args.directory, changed_files=args.changed, since=args.since)
+        print(_impact_json(result) if args.json else _impact_table(result))
 
 
 if __name__ == "__main__":
