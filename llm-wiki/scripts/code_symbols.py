@@ -159,6 +159,39 @@ REFERENCE_QUERIES = {
     "cpp": "(call_expression function: (identifier) @ref)",
 }
 
+# Import-binding queries for the import-aware languages (Python/JS/TS/TSX). These
+# capture, per bound local name, its origin module and (for named imports) the
+# original definition name. Each distinct binding surfaces as its OWN match, so
+# multi-name statements (`from util import a as x, b as y`) MUST be read with
+# ``QueryCursor.matches()`` — ``.captures()`` groups by capture-name in an
+# independent, non-deterministic order and mis-pairs local/orig/module. The other
+# six M2 languages have no import query and degrade to name-based edges.
+IMPORT_QUERIES = {
+    "python": """
+        (import_statement name: (dotted_name) @imodule)
+        (import_statement name: (aliased_import name: (dotted_name) @iorig alias: (identifier) @ialias))
+        (import_from_statement module_name: (dotted_name) @fmodule name: (dotted_name) @fname)
+        (import_from_statement module_name: (dotted_name) @fmodule name: (aliased_import name: (dotted_name) @forig alias: (identifier) @falias))
+        (import_from_statement module_name: (relative_import) @frelmodule name: (dotted_name) @fname)
+        (import_from_statement module_name: (relative_import) @frelmodule name: (aliased_import name: (dotted_name) @forig alias: (identifier) @falias))
+    """,
+    "javascript": """
+        (import_statement (import_clause (named_imports (import_specifier) @tsspec)) source: (string (string_fragment) @tsmodule))
+        (import_statement (import_clause (namespace_import (identifier) @tsns)) source: (string (string_fragment) @tsmodule))
+        (import_statement (import_clause (identifier) @tsdefault) source: (string (string_fragment) @tsmodule))
+    """,
+    "typescript": """
+        (import_statement (import_clause (named_imports (import_specifier) @tsspec)) source: (string (string_fragment) @tsmodule))
+        (import_statement (import_clause (namespace_import (identifier) @tsns)) source: (string (string_fragment) @tsmodule))
+        (import_statement (import_clause (identifier) @tsdefault) source: (string (string_fragment) @tsmodule))
+    """,
+    "tsx": """
+        (import_statement (import_clause (named_imports (import_specifier) @tsspec)) source: (string (string_fragment) @tsmodule))
+        (import_statement (import_clause (namespace_import (identifier) @tsns)) source: (string (string_fragment) @tsmodule))
+        (import_statement (import_clause (identifier) @tsdefault) source: (string (string_fragment) @tsmodule))
+    """,
+}
+
 # Node types that mark a class-like scope. A captured @function whose nearest
 # enclosing scope is one of these is a method rather than a free function.
 CLASS_ANCESTOR_TYPES = {
@@ -202,6 +235,7 @@ FUNCTION_SCOPE_TYPES = {
 _language_cache = {}
 _query_cache = {}
 _ref_query_cache = {}
+_import_query_cache = {}
 
 
 def _require_tree_sitter() -> None:
@@ -230,6 +264,16 @@ def _get_ref_query(language_name: str):
             _language_cache[language_name], REFERENCE_QUERIES[language_name]
         )
     return _ref_query_cache[language_name]
+
+
+def _get_import_query(language_name: str):
+    if language_name not in _import_query_cache:
+        if language_name not in _language_cache:
+            _language_cache[language_name] = get_language(language_name)
+        _import_query_cache[language_name] = _ts.Query(
+            _language_cache[language_name], IMPORT_QUERIES[language_name]
+        )
+    return _import_query_cache[language_name]
 
 
 def _normalize_import_name(text: str) -> str:
@@ -336,6 +380,175 @@ def _reference_names(captures) -> set[str]:
         for node in nodes:
             names.add(node.text.decode("utf-8", errors="replace"))
     return names
+
+
+def _node_text(node) -> str:
+    return node.text.decode("utf-8", errors="replace")
+
+
+def _first_text(caps, name):
+    nodes = caps.get(name)
+    return _node_text(nodes[0]) if nodes else None
+
+
+def _python_binding(caps: dict) -> tuple | None:
+    """Turn one Python import-query match into ``(local, {module, orig, kind})``."""
+    if "imodule" in caps:
+        module = _first_text(caps, "imodule")
+        # An unaliased whole-module import binds the head segment, which denotes the
+        # head package (`import a.b.c` -> `a` -> package `a`), so the module is the head.
+        head = module.split(".")[0]
+        return head, {"module": head, "orig": None, "kind": "module"}
+    if "iorig" in caps:
+        return _first_text(caps, "ialias"), {
+            "module": _first_text(caps, "iorig"),
+            "orig": None,
+            "kind": "module",
+        }
+    if "fmodule" in caps or "frelmodule" in caps:
+        relative = "frelmodule" in caps
+        module = _first_text(caps, "frelmodule" if relative else "fmodule")
+        if "falias" in caps:
+            local, orig = _first_text(caps, "falias"), _first_text(caps, "forig")
+        else:
+            local = orig = _first_text(caps, "fname")
+        return local, {
+            "module": module,
+            "orig": orig,
+            "kind": "relative" if relative else "named",
+        }
+    return None
+
+
+def _js_binding(caps: dict) -> tuple | None:
+    """Turn one JS/TS import-query match into ``(local, {module, orig, kind})``."""
+    module = _first_text(caps, "tsmodule")
+    if module is None:
+        return None
+    if "tsspec" in caps:
+        spec = caps["tsspec"][0]
+        name_node = spec.child_by_field_name("name")
+        alias_node = spec.child_by_field_name("alias")
+        orig = _node_text(name_node) if name_node is not None else None
+        local = _node_text(alias_node) if alias_node is not None else orig
+        return local, {"module": module, "orig": orig, "kind": "named"}
+    if "tsns" in caps:
+        return _first_text(caps, "tsns"), {"module": module, "orig": None, "kind": "module"}
+    if "tsdefault" in caps:
+        return _first_text(caps, "tsdefault"), {"module": module, "orig": None, "kind": "module"}
+    return None
+
+
+def _import_bindings_from_tree(tree, language_name: str) -> dict[str, dict]:
+    """Map each bound local name to its ``{module, orig, kind}`` record.
+
+    A tree-level helper mirroring ``_definition_names``/``_reference_names``: it
+    consumes an already-parsed tree so a single cached parse feeds definitions,
+    references and import-bindings. Uses ``QueryCursor.matches()`` so each binding
+    keeps its own module/orig/local grouped correctly. Languages without an import
+    query (the six non-import-aware M2 languages) yield ``{}``.
+    """
+    if language_name not in IMPORT_QUERIES:
+        return {}
+    build = _python_binding if language_name == "python" else _js_binding
+    matches = _ts.QueryCursor(_get_import_query(language_name)).matches(tree.root_node)
+    bindings: dict[str, dict] = {}
+    for _pattern_index, caps in matches:
+        result = build(caps)
+        if result is not None and result[0] is not None:
+            bindings[result[0]] = result[1]
+    return bindings
+
+
+def import_bindings(path: str) -> dict[str, dict]:
+    """Return ``path``'s import bindings ``{local: {module, orig, kind}}``.
+
+    The file is parsed once and delegated to ``_import_bindings_from_tree``. A file
+    whose language is not import-aware (or that has no imports) yields ``{}`` rather
+    than an error. Raises ``CodeSymbolsUnavailable`` when tree-sitter is absent.
+    """
+    _require_tree_sitter()
+
+    ext = os.path.splitext(path)[1].lower()
+    language_name = EXT_TO_LANG.get(ext)
+    if language_name is None or language_name not in IMPORT_QUERIES:
+        return {}
+
+    with open(path, "rb") as f:
+        source = f.read()
+    tree = get_parser(language_name).parse(source)
+    return _import_bindings_from_tree(tree, language_name)
+
+
+# Source roots searched (in this fixed order) when resolving an absolute dotted
+# module: the repo root first, then a conventional ``src/`` layout.
+_SOURCE_ROOTS = ("", "src")
+# JS/TS relative-specifier resolution precedence (first match wins).
+_JS_EXTENSIONS = (".ts", ".tsx", ".js")
+
+
+def _candidate_in_index(candidate: str, repo_index) -> str | None:
+    return candidate if candidate in repo_index else None
+
+
+def resolve_module(module: str, from_file: str, repo_index) -> str | None:
+    """Resolve an import ``module`` to a ``dir``-relative file in ``repo_index``.
+
+    Pure path logic over the ``repo_index`` file set (no filesystem access), so it
+    needs no parser. Handles JS/TS relative specifiers (``./x`` — precedence
+    ``.ts > .tsx > .js > index``), Python relative imports (``.pkg`` — resolved
+    against ``from_file``'s directory, up one level per extra leading dot), and
+    absolute dotted Python modules (``pkg.mod`` -> ``pkg/mod.py`` before
+    ``pkg/mod/__init__.py``, searched repo-root then ``src/``). Unresolvable
+    (stdlib / third-party / path-aliased / absent) -> ``None``.
+    """
+    if not module:
+        return None
+
+    from_dir = os.path.dirname(from_file)
+
+    # JS/TS relative specifier: ./x or ../x (a leading dot FOLLOWED BY a slash).
+    if module.startswith("./") or module.startswith("../"):
+        base = os.path.normpath(os.path.join(from_dir, module))
+        for ext in _JS_EXTENSIONS:
+            hit = _candidate_in_index(base + ext, repo_index)
+            if hit is not None:
+                return hit
+        for ext in _JS_EXTENSIONS:
+            hit = _candidate_in_index(os.path.join(base, "index" + ext), repo_index)
+            if hit is not None:
+                return hit
+        return None
+
+    # Python relative import: leading dots (no slash), walk up one level per extra dot.
+    if module.startswith("."):
+        dots = len(module) - len(module.lstrip("."))
+        remainder = module[dots:].replace(".", os.sep)
+        base = from_dir
+        for _ in range(dots - 1):
+            base = os.path.dirname(base)
+        target = os.path.normpath(os.path.join(base, remainder)) if remainder else base
+        # A bare dot (`from . import x`) refers to the package itself, never a sibling
+        # module file, so only the __init__.py candidate applies.
+        if remainder:
+            candidates = (target + ".py", os.path.join(target, "__init__.py"))
+        else:
+            candidates = (os.path.join(target, "__init__.py"),)
+        for candidate in candidates:
+            hit = _candidate_in_index(candidate, repo_index)
+            if hit is not None:
+                return hit
+        return None
+
+    # Absolute dotted Python module, searched repo-root then src/.
+    modpath = module.replace(".", os.sep)
+    for root in _SOURCE_ROOTS:
+        base = os.path.join(root, modpath) if root else modpath
+        for candidate in (base + ".py", os.path.join(base, "__init__.py")):
+            hit = _candidate_in_index(candidate, repo_index)
+            if hit is not None:
+                return hit
+    return None
 
 
 def _iter_source_files(directory: str):

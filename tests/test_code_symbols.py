@@ -404,3 +404,77 @@ def test_repomap_parses_each_file_once(tmp_path, monkeypatch):
     # 3 source files, each parsed exactly once (def AND ref queries share one tree).
     assert counter[0] <= 3
     assert counter[0] == 3
+
+
+@pytest.mark.requires_tree_sitter
+def test_import_bindings(tmp_path):
+    py = tmp_path / "m.py"
+    py.write_text(
+        "from util import helper\n"
+        "from util import helper as h\n"
+        "import util as u\n"
+        "from .util import x\n",
+        encoding="utf-8",
+    )
+    bindings = code_symbols.import_bindings(str(py))
+
+    assert bindings["helper"] == {"module": "util", "orig": "helper", "kind": "named"}
+    # `as h` — the local name is aliased but the ORIGINAL definition name is preserved.
+    assert bindings["h"] == {"module": "util", "orig": "helper", "kind": "named"}
+    assert bindings["u"] == {"module": "util", "orig": None, "kind": "module"}
+    # `from .util import x` — leading dot preserved, kind relative, orig is the name.
+    assert bindings["x"] == {"module": ".util", "orig": "x", "kind": "relative"}
+
+    ts = tmp_path / "m.ts"
+    ts.write_text("import {helper} from './util';\n", encoding="utf-8")
+    ts_bindings = code_symbols.import_bindings(str(ts))
+    assert ts_bindings["helper"] == {
+        "module": "./util",
+        "orig": "helper",
+        "kind": "named",
+    }
+
+
+def test_resolve_module():
+    repo_index = {
+        "util.py",
+        "util.ts",
+        "util.tsx",
+        "util.js",
+        "pkg/mod.py",
+        "pkg/mod/__init__.py",
+        "pkg/util.py",
+        "src/svc.py",
+        "src/util.py",
+    }
+    resolve = code_symbols.resolve_module
+
+    # Absolute dotted -> mod.py.
+    assert resolve("util", "a.py", repo_index) == "util.py"
+    # Module-file precedence over package __init__.
+    assert resolve("pkg.mod", "a.py", repo_index) == "pkg/mod.py"
+    # JS/TS relative specifier precedence: .ts > .tsx > .js.
+    assert resolve("./util", "a.ts", repo_index) == "util.ts"
+    # Python relative import resolves against the referrer's directory.
+    assert resolve(".util", "pkg/b.py", repo_index) == "pkg/util.py"
+    # Source-root search: repo-root tried BEFORE src/, so a name present in both
+    # resolves at the repo root.
+    assert resolve("util", "a.py", repo_index) == "util.py"
+    # Src-layout: absent at repo root, found under src/.
+    assert resolve("svc", "app.py", repo_index) == "src/svc.py"
+    # Stdlib / absent module -> None (no edge; falls back to name-based).
+    assert resolve("os", "a.py", repo_index) is None
+    # A bare-dot relative import (`from . import x`) refers to the package itself:
+    # it resolves to the package __init__.py, never a sibling `pkg.py` module file.
+    assert resolve(".", "pkg/b.py", {"pkg.py", "pkg/__init__.py"}) == "pkg/__init__.py"
+
+
+@pytest.mark.requires_tree_sitter
+def test_import_bindings_unaliased_dotted(tmp_path):
+    # `import a.b.c` binds the head name `a`, which denotes package `a` — so the
+    # recorded module is the head `a` (not the full dotted path), so a later `a.foo()`
+    # resolves to package `a`, not `a/b/c.py`.
+    src = tmp_path / "m.py"
+    src.write_text("import a.b.c\n", encoding="utf-8")
+    b = code_symbols.import_bindings(str(src))
+    assert b["a"] == {"module": "a", "orig": None, "kind": "module"}
