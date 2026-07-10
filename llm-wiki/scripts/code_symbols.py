@@ -159,6 +159,39 @@ REFERENCE_QUERIES = {
     "cpp": "(call_expression function: (identifier) @ref)",
 }
 
+# Qualified-call reference queries for the cross-file code graph (M4). SEPARATE
+# from ``REFERENCE_QUERIES`` (M2, left byte-identical): these additionally capture
+# attribute/qualified calls ``X.y()`` as an ``@obj``/``@attr`` pair for the four
+# import-aware languages, so ``build_codegraph`` can resolve a whole-module call
+# through its import binding. The obj/attr pairing MUST be read via
+# ``QueryCursor.matches()`` (per-match grouping); ``.captures()`` returns @obj and
+# @attr in independent, non-deterministic orders and mis-pairs them. The other six
+# languages capture only the bare callee, keeping M2's name-based edges.
+M4_REFERENCE_QUERIES = {
+    "python": """
+        (call function: (identifier) @bare)
+        (call function: (attribute object: (identifier) @obj attribute: (identifier) @attr))
+    """,
+    "javascript": """
+        (call_expression function: (identifier) @bare)
+        (call_expression function: (member_expression object: (identifier) @obj property: (property_identifier) @attr))
+    """,
+    "typescript": """
+        (call_expression function: (identifier) @bare)
+        (call_expression function: (member_expression object: (identifier) @obj property: (property_identifier) @attr))
+    """,
+    "tsx": """
+        (call_expression function: (identifier) @bare)
+        (call_expression function: (member_expression object: (identifier) @obj property: (property_identifier) @attr))
+    """,
+    "go": "(call_expression function: (identifier) @bare)",
+    "rust": "(call_expression function: (identifier) @bare)",
+    "java": "(method_invocation name: (identifier) @bare)",
+    "ruby": "(call method: (identifier) @bare)",
+    "c": "(call_expression function: (identifier) @bare)",
+    "cpp": "(call_expression function: (identifier) @bare)",
+}
+
 # Import-binding queries for the import-aware languages (Python/JS/TS/TSX). These
 # capture, per bound local name, its origin module and (for named imports) the
 # original definition name. Each distinct binding surfaces as its OWN match, so
@@ -235,6 +268,7 @@ FUNCTION_SCOPE_TYPES = {
 _language_cache = {}
 _query_cache = {}
 _ref_query_cache = {}
+_m4_ref_query_cache = {}
 _import_query_cache = {}
 
 
@@ -264,6 +298,16 @@ def _get_ref_query(language_name: str):
             _language_cache[language_name], REFERENCE_QUERIES[language_name]
         )
     return _ref_query_cache[language_name]
+
+
+def _get_m4_ref_query(language_name: str):
+    if language_name not in _m4_ref_query_cache:
+        if language_name not in _language_cache:
+            _language_cache[language_name] = get_language(language_name)
+        _m4_ref_query_cache[language_name] = _ts.Query(
+            _language_cache[language_name], M4_REFERENCE_QUERIES[language_name]
+        )
+    return _m4_ref_query_cache[language_name]
 
 
 def _get_import_query(language_name: str):
@@ -480,6 +524,31 @@ def import_bindings(path: str) -> dict[str, dict]:
     return _import_bindings_from_tree(tree, language_name)
 
 
+def _m4_references_from_tree(tree, language_name: str):
+    """Return a file's call references as ``(bare_names, qualified_pairs)``.
+
+    A tree-level helper (parallel to ``_reference_names``) consuming an
+    already-parsed tree, so ``build_codegraph`` runs it on the ONE cached parse.
+    ``bare_names`` is the set of bare callee identifiers (``y()``); ``qualified_pairs``
+    is the set of ``(object, attribute)`` tuples from attribute/qualified calls
+    (``X.y()``) for the four import-aware languages. The obj/attr pairing is read via
+    ``QueryCursor.matches()`` so each pair stays grouped (``.captures()`` mis-pairs).
+    Languages without an M4 query yield empty sets.
+    """
+    bare: set[str] = set()
+    qualified: set[tuple[str, str]] = set()
+    if language_name not in M4_REFERENCE_QUERIES:
+        return bare, qualified
+    matches = _ts.QueryCursor(_get_m4_ref_query(language_name)).matches(tree.root_node)
+    for _pattern_index, caps in matches:
+        if "bare" in caps:
+            for node in caps["bare"]:
+                bare.add(_node_text(node))
+        elif "obj" in caps and "attr" in caps:
+            qualified.add((_node_text(caps["obj"][0]), _node_text(caps["attr"][0])))
+    return bare, qualified
+
+
 # Source roots searched (in this fixed order) when resolving an absolute dotted
 # module: the repo root first, then a conventional ``src/`` layout.
 _SOURCE_ROOTS = ("", "src")
@@ -660,6 +729,122 @@ def build_repomap(directory: str) -> dict:
         "files": files,
         "ranks": pagerank(adjacency),
         "edges": sorted(edge_set),
+    }
+
+
+def build_codegraph(directory: str) -> dict:
+    """Build an import-aware typed cross-file graph over ``directory``.
+
+    Each source file is parsed exactly once; the definition, M4-reference and
+    import-binding passes run on that single cached tree, and the ``repo_index``
+    (the ``dir``-relative file set) is built once. Every reference is resolved
+    import-first — a named import bound to a module→file that defines the original
+    name, or a whole-module ``X.y()`` whose receiver resolves to a file — and falls
+    back to M2 name-based edges keyed on the called name (bare) or the attribute
+    (qualified) when it does not resolve. Returns a dict with sorted ``files``; a
+    sorted ``edges`` list of ``(from, to, kind, resolution)`` tuples where ``kind``
+    is ``imports`` / ``references`` / ``depends_on`` (the deduped union used for
+    impact) and ``resolution`` is ``resolved`` / ``name_based``; and the resolution
+    diagnostic ``resolved_edges`` / ``name_based_edges`` / ``resolution_rate`` over
+    the reference edges. Raises ``CodeSymbolsUnavailable`` when the optional
+    tree-sitter dependency is absent.
+    """
+    _require_tree_sitter()
+
+    file_defs: dict[str, set[str]] = {}
+    file_bare: dict[str, set[str]] = {}
+    file_qualified: dict[str, set[tuple[str, str]]] = {}
+    file_bindings: dict[str, dict[str, dict]] = {}
+    for full, rel, language_name in _iter_source_files(directory):
+        with open(full, "rb") as f:
+            source = f.read()
+        tree = get_parser(language_name).parse(source)
+        def_captures = _ts.QueryCursor(_get_query(language_name)).captures(tree.root_node)
+        file_defs[rel] = _definition_names(def_captures)
+        file_bare[rel], file_qualified[rel] = _m4_references_from_tree(tree, language_name)
+        file_bindings[rel] = _import_bindings_from_tree(tree, language_name)
+
+    repo_index = set(file_defs)
+    definers: dict[str, set[str]] = {}
+    for rel, names in file_defs.items():
+        for name in names:
+            definers.setdefault(name, set()).add(rel)
+
+    import_pairs: set[tuple[str, str]] = set()
+    resolved_refs: set[tuple[str, str]] = set()
+    name_based_refs: set[tuple[str, str]] = set()
+
+    for rel in file_defs:
+        bindings = file_bindings[rel]
+
+        for binding in bindings.values():
+            target = resolve_module(binding["module"], rel, repo_index)
+            if target is not None and target != rel:
+                import_pairs.add((rel, target))
+
+        for name in file_bare[rel]:
+            binding = bindings.get(name)
+            resolved = None
+            if binding is not None and binding["kind"] in ("named", "relative"):
+                candidate = resolve_module(binding["module"], rel, repo_index)
+                if (
+                    candidate is not None
+                    and candidate != rel
+                    and binding["orig"] in file_defs.get(candidate, ())
+                ):
+                    resolved = candidate
+            if resolved is not None:
+                resolved_refs.add((rel, resolved))
+            else:
+                for definer in definers.get(name, ()):
+                    if definer != rel:
+                        name_based_refs.add((rel, definer))
+
+        for obj, attr in file_qualified[rel]:
+            binding = bindings.get(obj)
+            resolved = None
+            if binding is not None and binding["kind"] == "module":
+                candidate = resolve_module(binding["module"], rel, repo_index)
+                if candidate is not None and candidate != rel:
+                    resolved = candidate
+            if resolved is not None:
+                resolved_refs.add((rel, resolved))
+            else:
+                for definer in definers.get(attr, ()):
+                    if definer != rel:
+                        name_based_refs.add((rel, definer))
+
+    # A file pair reached by both a resolved and a name-based reference is a single
+    # dependency: resolved wins, so each (src, dst) yields at most one references edge
+    # and resolution_rate is measured per dependency pair, not per (pair, tag).
+    name_based_refs -= resolved_refs
+
+    edges: set[tuple[str, str, str, str]] = set()
+    for src, dst in import_pairs:
+        edges.add((src, dst, "imports", "resolved"))
+    for src, dst in resolved_refs:
+        edges.add((src, dst, "references", "resolved"))
+    for src, dst in name_based_refs:
+        edges.add((src, dst, "references", "name_based"))
+
+    resolved_pairs = import_pairs | resolved_refs
+    for src, dst in resolved_pairs | name_based_refs:
+        resolution = "resolved" if (src, dst) in resolved_pairs else "name_based"
+        edges.add((src, dst, "depends_on", resolution))
+
+    resolved_edges = sum(
+        1 for _s, _d, kind, res in edges if kind == "references" and res == "resolved"
+    )
+    name_based_edges = sum(
+        1 for _s, _d, kind, res in edges if kind == "references" and res == "name_based"
+    )
+    total_refs = resolved_edges + name_based_edges
+    return {
+        "files": sorted(file_defs),
+        "edges": sorted(edges),
+        "resolved_edges": resolved_edges,
+        "name_based_edges": name_based_edges,
+        "resolution_rate": (resolved_edges / total_refs) if total_refs else 0.0,
     }
 
 

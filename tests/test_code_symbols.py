@@ -478,3 +478,188 @@ def test_import_bindings_unaliased_dotted(tmp_path):
     src.write_text("import a.b.c\n", encoding="utf-8")
     b = code_symbols.import_bindings(str(src))
     assert b["a"] == {"module": "a", "orig": None, "kind": "module"}
+
+
+@pytest.mark.requires_tree_sitter
+def test_qualified_call_pairing():
+    # Nested-argument call: three single-identifier-receiver qualified calls. The
+    # M4 extractor pairs obj/attr via QueryCursor.matches() (per-match grouping),
+    # so the pair set is deterministic. A .captures()-index implementation permutes
+    # @obj/@attr independently and mis-pairs to {(a,foo),(b,baz),(c,bar)} — it fails.
+    tree = code_symbols.get_parser("python").parse(b"a.foo(b.bar(), c.baz())\n")
+    bare, qualified = code_symbols._m4_references_from_tree(tree, "python")
+    assert qualified == {("a", "foo"), ("b", "bar"), ("c", "baz")}
+    assert bare == set()
+
+
+def _write_collision_repo(root):
+    (root / "a.py").write_text(
+        "def helper():\n    return 1\n\n\ndef other():\n    return 2\n",
+        encoding="utf-8",
+    )
+    (root / "dup.py").write_text("def helper():\n    return 3\n", encoding="utf-8")
+    (root / "b.py").write_text(
+        "from a import helper\n\n\ndef use():\n    return helper()\n",
+        encoding="utf-8",
+    )
+    (root / "q.py").write_text(
+        "import a\nimport dup\n\n\ndef use():\n    a.other()\n    dup.helper()\n",
+        encoding="utf-8",
+    )
+
+
+@pytest.mark.requires_tree_sitter
+def test_codegraph_resolves_and_beats_collision(tmp_path):
+    _write_collision_repo(tmp_path)
+
+    result = code_symbols.build_codegraph(str(tmp_path))
+
+    resolved = {
+        (src, dst)
+        for src, dst, kind, res in result["edges"]
+        if kind == "references" and res == "resolved"
+    }
+    # from a import helper -> b resolves to a; import a/dup with a.other()/dup.helper()
+    # -> q resolves to a and dup. The import binding beats the helper name collision.
+    assert resolved == {("b.py", "a.py"), ("q.py", "a.py"), ("q.py", "dup.py")}
+    all_pairs = {(src, dst) for src, dst, _kind, _res in result["edges"]}
+    assert ("b.py", "dup.py") not in all_pairs
+
+
+@pytest.mark.requires_tree_sitter
+def test_name_based_fallback_recall(tmp_path):
+    (tmp_path / "a.py").write_text(
+        "def helper():\n    return 1\n\n\ndef other():\n    return 2\n",
+        encoding="utf-8",
+    )
+    (tmp_path / "dup.py").write_text("def helper():\n    return 3\n", encoding="utf-8")
+    (tmp_path / "e.py").write_text("def zzz():\n    return 4\n", encoding="utf-8")
+    (tmp_path / "c.py").write_text(
+        "def use():\n    helper()\n    thing.zzz()\n",
+        encoding="utf-8",
+    )
+
+    result = code_symbols.build_codegraph(str(tmp_path))
+
+    name_based = {
+        (src, dst)
+        for src, dst, kind, res in result["edges"]
+        if kind == "references" and res == "name_based"
+    }
+    # An un-imported bare helper() links BOTH definers (name-based recall preserved).
+    assert ("c.py", "a.py") in name_based
+    assert ("c.py", "dup.py") in name_based
+    # A qualified thing.zzz() whose receiver `thing` is not a module binding keys the
+    # name-based fallback on the attribute zzz -> its sole definer e.py.
+    assert ("c.py", "e.py") in name_based
+    resolved = {
+        (src, dst)
+        for src, dst, kind, res in result["edges"]
+        if kind == "references" and res == "resolved"
+    }
+    assert resolved == set()
+
+
+@pytest.mark.requires_tree_sitter
+def test_typed_edges_and_diagnostic(tmp_path):
+    _write_collision_repo(tmp_path)
+
+    result = code_symbols.build_codegraph(str(tmp_path))
+    edges = result["edges"]
+
+    # b.py both imports a.py (from a import helper) AND references it (helper()).
+    kinds_ba = {kind for src, dst, kind, _res in edges if (src, dst) == ("b.py", "a.py")}
+    assert "imports" in kinds_ba
+    assert "references" in kinds_ba
+    depends_ba = [
+        e for e in edges if e[0] == "b.py" and e[1] == "a.py" and e[2] == "depends_on"
+    ]
+    assert len(depends_ba) == 1
+
+    assert result["resolved_edges"] == 3
+    assert result["name_based_edges"] == 0
+    assert result["resolution_rate"] > 0
+
+
+@pytest.mark.requires_tree_sitter
+def test_codegraph_pair_resolution_priority(tmp_path):
+    # A file pair reached by BOTH a resolved (imported) and a name-based (un-imported)
+    # reference yields ONE references edge, tagged resolved (resolved wins per pair),
+    # so resolution_rate is measured per dependency pair.
+    (tmp_path / "a.py").write_text(
+        "def foo():\n    return 1\n\ndef bar():\n    return 2\n", encoding="utf-8"
+    )
+    (tmp_path / "b.py").write_text(
+        "from a import foo\nfoo()\nbar()\n", encoding="utf-8"
+    )
+    result = code_symbols.build_codegraph(str(tmp_path))
+    ref_edges = {
+        (s, d, res) for s, d, kind, res in result["edges"] if kind == "references"
+    }
+    assert ("b.py", "a.py", "resolved") in ref_edges
+    assert ("b.py", "a.py", "name_based") not in ref_edges
+    assert result["resolved_edges"] == 1
+    assert result["name_based_edges"] == 0
+    assert result["resolution_rate"] == 1.0
+
+
+@pytest.mark.requires_tree_sitter
+def test_codegraph_parses_each_file_once(tmp_path, monkeypatch):
+    _write_collision_repo(tmp_path)
+
+    parse_counter = [0]
+    real_get_parser = code_symbols.get_parser
+
+    class _CountingParser:
+        def __init__(self, real):
+            self._real = real
+
+        def parse(self, *args, **kwargs):
+            parse_counter[0] += 1
+            return self._real.parse(*args, **kwargs)
+
+        def __getattr__(self, name):
+            return getattr(self._real, name)
+
+    monkeypatch.setattr(
+        code_symbols,
+        "get_parser",
+        lambda lang: _CountingParser(real_get_parser(lang)),
+    )
+
+    walk_counter = [0]
+    real_iter = code_symbols._iter_source_files
+
+    def counting_iter(directory):
+        walk_counter[0] += 1
+        return list(real_iter(directory))
+
+    monkeypatch.setattr(code_symbols, "_iter_source_files", counting_iter)
+
+    code_symbols.build_codegraph(str(tmp_path))
+
+    # 4 source files, each parsed once (defs + M4-refs + imports share one tree).
+    assert parse_counter[0] == 4
+    # The repo_index / file walk is built once, not once per reference.
+    assert walk_counter[0] == 1
+
+
+@pytest.mark.requires_tree_sitter
+def test_repomap_unchanged(tmp_path, capsys):
+    # The fixture CONTAINS a qualified call u.f(); under M2's bare-identifier-only
+    # REFERENCE_QUERIES it yields NO edge. If the M4 qualified-call query leaked into
+    # build_repomap, a spurious a.py -> u.py edge would appear and diverge from this
+    # golden, captured from the pre-M4 build_repomap.
+    (tmp_path / "u.py").write_text("def f():\n    return 1\n", encoding="utf-8")
+    (tmp_path / "a.py").write_text("import u\nu.f()\n", encoding="utf-8")
+
+    code_symbols.main([str(tmp_path), "repomap", "--json"])
+    data = json.loads(capsys.readouterr().out)
+
+    assert data == {
+        "ranked": [
+            {"file": "a.py", "rank": 0.5},
+            {"file": "u.py", "rank": 0.5},
+        ],
+        "edges": [],
+    }
