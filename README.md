@@ -102,6 +102,7 @@ Then ask Claude: *"Set up a knowledge base wiki in ./my-wiki and ingest these do
 **Optional:**
 - `sentence-transformers` — for local CPU-based embeddings (no API key needed)
 - `networkx` — for graph analysis (centrality, communities, paths)
+- `tree-sitter` + `tree-sitter-language-pack` — for per-file code symbols and the repo map (`pip install tree-sitter tree-sitter-language-pack`). Without them, code ingests as plain text
 - Any OpenAI-compatible or Anthropic-compatible API — for remote embeddings and multi-query expansion. Configure via `EMBEDDING_BASE_URL` / `EXPANSION_BASE_URL` environment variables.
 
 ## Project Structure

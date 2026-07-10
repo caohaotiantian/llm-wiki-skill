@@ -102,6 +102,7 @@ cp -r llm-wiki-skill/llm-wiki .claude/skills/llm-wiki
 **可选：**
 - `sentence-transformers` — 用于本地 CPU 嵌入（无需 API 密钥）
 - `networkx` — 用于图谱分析（重要性排名、社区检测、路径查找）
+- `tree-sitter` + `tree-sitter-language-pack` — 用于逐文件代码符号提取和仓库地图（`pip install tree-sitter tree-sitter-language-pack`）。未安装时，代码按纯文本摄入
 - 任何 OpenAI 兼容或 Anthropic 兼容的 API — 用于远程嵌入和多查询扩展。通过 `EMBEDDING_BASE_URL` / `EXPANSION_BASE_URL` 环境变量配置。
 
 ## 项目结构
