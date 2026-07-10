@@ -9,6 +9,8 @@ import pytest
 
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "llm-wiki", "scripts"))
 
+import networkx as nx
+
 from graph import (
     build_graph,
     find_neighbors,
@@ -176,3 +178,36 @@ def test_build_graph_empty(tmp_path):
     wiki.mkdir()
     g = build_graph(tmp_path)
     assert g.number_of_nodes() == 0
+
+
+def _make_typed_digraph():
+    g = nx.DiGraph()
+    g.add_nodes_from(["a", "b", "c", "d"])
+    g.add_edge("a", "b", link_type="depends_on")
+    g.add_edge("a", "c", link_type="references")
+    g.add_edge("d", "a", link_type="depends_on")
+    return g
+
+
+def test_neighbors_link_type_and_direction():
+    g = _make_typed_digraph()
+
+    out_depends = find_neighbors(g, "a", direction="out", link_types={"depends_on"})
+    assert {n["slug"] for n in out_depends} == {"b"}
+
+    in_depends = find_neighbors(g, "a", direction="in", link_types={"depends_on"})
+    assert {n["slug"] for n in in_depends} == {"d"}
+
+    out_all = find_neighbors(g, "a", direction="out")
+    assert {n["slug"] for n in out_all} == {"b", "c"}
+
+
+def test_neighbors_default_unchanged():
+    g = _make_typed_digraph()
+
+    result = find_neighbors(g, "a")
+    assert {(n["slug"], n["distance"], n["link_type"]) for n in result} == {
+        ("d", 1, "depends_on"),
+        ("c", 1, "references"),
+        ("b", 1, "depends_on"),
+    }

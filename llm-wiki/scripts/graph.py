@@ -148,17 +148,39 @@ def build_graph(vault_path: str | Path) -> nx.DiGraph:
 # ---------------------------------------------------------------------------
 
 def find_neighbors(
-    g: nx.DiGraph, slug: str, depth: int = 1
+    g: nx.DiGraph,
+    slug: str,
+    depth: int = 1,
+    direction: str = "both",
+    link_types: set[str] | None = None,
 ) -> list[dict[str, Any]]:
     """Return pages within *depth* hops of *slug*.
+
+    ``direction`` selects ``out`` (outgoing edges), ``in`` (incoming edges), or
+    ``both`` (undirected).  ``link_types``, when given, keeps only edges whose
+    ``link_type`` is in the set.  With the defaults (``both`` and no
+    ``link_types``) traversal is the plain undirected search.
 
     Each result is ``{"slug": ..., "distance": ..., "link_type": ...}``.
     """
     if slug not in g:
         print(f"Warning: slug '{slug}' not found in graph", file=sys.stderr)
         return []
-    undirected = g.to_undirected(as_view=True)
-    lengths = nx.single_source_shortest_path_length(undirected, slug, cutoff=depth)
+    if direction == "both" and link_types is None:
+        search = g.to_undirected(as_view=True)
+    else:
+        filtered = nx.DiGraph()
+        filtered.add_nodes_from(g)
+        for u, v, data in g.edges(data=True):
+            if link_types is None or data.get("link_type") in link_types:
+                filtered.add_edge(u, v)
+        if direction == "out":
+            search = filtered
+        elif direction == "in":
+            search = filtered.reverse(copy=False)
+        else:
+            search = filtered.to_undirected(as_view=True)
+    lengths = nx.single_source_shortest_path_length(search, slug, cutoff=depth)
     results: list[dict[str, Any]] = []
     for node, dist in sorted(lengths.items(), key=lambda x: x[1]):
         if node == slug:
@@ -471,6 +493,8 @@ def main(argv: list[str] | None = None) -> None:
     p_nb = sub.add_parser("neighbors", help="Pages within N hops", parents=[common])
     p_nb.add_argument("slug")
     p_nb.add_argument("--depth", type=int, default=1)
+    p_nb.add_argument("--link-type", default=None, help="Comma-separated link types to keep")
+    p_nb.add_argument("--direction", choices=["out", "in", "both"], default="both")
 
     p_pa = sub.add_parser("path", help="Shortest path between two pages", parents=[common])
     p_pa.add_argument("source")
@@ -510,7 +534,14 @@ def main(argv: list[str] | None = None) -> None:
     table_keys: list[str] | None = None
 
     if args.command == "neighbors":
-        result = find_neighbors(g, args.slug, depth=args.depth)
+        link_types = (
+            {t.strip() for t in args.link_type.split(",") if t.strip()}
+            if args.link_type
+            else None
+        )
+        result = find_neighbors(
+            g, args.slug, depth=args.depth, direction=args.direction, link_types=link_types
+        )
         table_keys = ["slug", "distance", "link_type"]
     elif args.command == "path":
         result = find_shortest_path(g, args.source, args.target)
