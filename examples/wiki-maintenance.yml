@@ -72,6 +72,18 @@ jobs:
           python "$SCRIPTS/graph.py" "$VAULT" orphans >> "$report" 2>&1
           echo '```' >> "$report"
 
+          # Source drift: run scan.py over raw/ and key the decision off the
+          # PARSED JSON, not the exit code (scan.py exits 1 on any actionable
+          # finding, and hard-exits with no JSON when raw/ is absent). A vault
+          # with no raw/ has no source drift.
+          source_drift=false
+          scanned=false
+          if [ -d "$VAULT/raw" ]; then
+            python "$SCRIPTS/scan.py" "$VAULT" --json > scan.json 2>scan.err
+            scanned=true
+            source_drift=$(python -c 'import json; r=json.load(open("scan.json")); print("true" if (r.get("no_op") is False or any(r.get(k) for k in ("new","modified","failed","low_quality"))) else "false")' 2>/dev/null || echo false)
+          fi
+
           # Drift = lint_links reported a problem (non-zero exit: dead links or
           # footnote errors) OR its text output contains stale/unbalanced/footnote
           # findings. Orphans are reported but do not trigger an issue by default
@@ -81,8 +93,23 @@ jobs:
           drift=false
           if [ "$lint_rc" -ne 0 ]; then drift=true; fi
           if grep -qE 'STALE|UNBALANCED|^L-[1-4]' "$report"; then drift=true; fi
+          if [ "$source_drift" = "true" ]; then drift=true; fi
+
+          # Append the raw scan report to the issue body AFTER the lint grep, so a
+          # raw/ path (e.g. an unchanged file under STALE_ARCHIVE/) cannot match the
+          # lint pattern and false-trigger drift. The source-drift decision above is
+          # keyed off the parsed JSON, independent of this human-readable section.
+          if [ "$scanned" = "true" ]; then
+            {
+              echo
+              echo '## Source drift'
+              echo '```'
+              cat scan.json scan.err
+              echo '```'
+            } >> "$report"
+          fi
           echo "drift=$drift" >> "$GITHUB_OUTPUT"
-          echo "Drift detected: $drift (lint exit $lint_rc)"
+          echo "Drift detected: $drift (lint exit $lint_rc, source drift $source_drift)"
 
       - name: Open or update the drift issue
         if: steps.detect.outputs.drift == 'true'
