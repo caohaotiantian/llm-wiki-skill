@@ -892,3 +892,108 @@ def test_codegraph_degrade_and_robust(tmp_path, monkeypatch):
 
     result = code_symbols.impact(str(tmp_path), ["a.py"])
     assert isinstance(result["impacted"], list)
+
+
+# ---------------------------------------------------------------------------
+# M8: code-wiki generation (codewiki)
+# ---------------------------------------------------------------------------
+
+def _write_codewiki_repo(root):
+    """a.py imports + calls b.py; b.py defines a function (survives the skip filter)."""
+    (root / "a.py").write_text("import b\n\n\ndef fa():\n    return b.fb()\n", encoding="utf-8")
+    (root / "b.py").write_text("def fb():\n    return 1\n", encoding="utf-8")
+
+
+def test_codewiki_slug_injective():
+    import re
+    s1 = code_symbols._codewiki_slug("a-b/c.py")
+    s2 = code_symbols._codewiki_slug("a/b-c.py")
+    assert s1 != s2  # the round-1 lossy-collision case
+    assert code_symbols._codewiki_slug("a/util.py") != code_symbols._codewiki_slug("b/util.py")
+    for s in (s1, s2):
+        assert re.fullmatch(r"[a-z0-9-]+", s)
+        assert re.search(r"-[0-9a-f]{8}$", s)  # 8-hex disambiguating suffix
+    # deterministic
+    assert code_symbols._codewiki_slug("a-b/c.py") == s1
+
+
+@pytest.mark.requires_tree_sitter
+def test_codewiki_deterministic(tmp_path):
+    _write_codewiki_repo(tmp_path)
+    first = code_symbols.build_codewiki(str(tmp_path))
+    second = code_symbols.build_codewiki(str(tmp_path))
+    assert [s["content"] for s in first] == [s["content"] for s in second]
+    assert [s["slug"] for s in first] == [s["slug"] for s in second]
+
+
+@pytest.mark.requires_tree_sitter
+def test_codewiki_page_contract(tmp_path):
+    from frontmatter import parse as parse_fm
+    _write_codewiki_repo(tmp_path)
+    specs = {s["slug"]: s for s in code_symbols.build_codewiki(str(tmp_path))}
+    a_slug = code_symbols._codewiki_slug("a.py")
+    b_slug = code_symbols._codewiki_slug("b.py")
+    spec = specs[a_slug]
+    fm, body = parse_fm(spec["content"])
+    assert fm["tags"] == ["source"]
+    assert fm["type"] == "code"
+    assert fm["source_type"] == "code"
+    assert fm["generated_by"] == "codewiki"
+    assert "source_path" in fm
+    targets = {(l["target"], l["type"]) for l in fm["links"]}
+    assert (b_slug, "imports") in targets
+    assert not any(t == "depends_on" for _, t in targets)  # not the union kind
+    for section in ("## Symbols", "## Dependencies Out", "## Dependencies In", "## Rank"):
+        assert section in body
+    assert body.lstrip().startswith("Defines ")  # the one-line summary
+
+
+@pytest.mark.requires_tree_sitter
+def test_codewiki_edges_filtered_to_generated_set(tmp_path):
+    # a.py imports a truly-empty package __init__.py (skipped) -> no links/body wikilink to it.
+    (tmp_path / "pkg").mkdir()
+    (tmp_path / "pkg" / "__init__.py").write_text("", encoding="utf-8")
+    (tmp_path / "a.py").write_text("import pkg\n\n\ndef fa():\n    return 1\n", encoding="utf-8")
+    from frontmatter import parse as parse_fm
+    specs = {s["slug"]: s for s in code_symbols.build_codewiki(str(tmp_path))}
+    a_slug = code_symbols._codewiki_slug("a.py")
+    init_slug = code_symbols._codewiki_slug("pkg/__init__.py")
+    fm, body = parse_fm(specs[a_slug]["content"])
+    # (i) no links: to the skipped file
+    assert all(l["target"] != init_slug for l in fm.get("links", []))
+    # (ii) no body wikilink to the skipped file (graph.py 3rd pass would mint a pageless node)
+    assert f"[[{init_slug}]]" not in body
+    # (iii) Dependencies In carries no [[ ]] (plain text, no reverse edges)
+    deps_in = body.split("## Dependencies In", 1)[1].split("## Rank", 1)[0]
+    assert "[[" not in deps_in
+
+
+@pytest.mark.requires_tree_sitter
+def test_codewiki_empty_file_skip(tmp_path):
+    (tmp_path / "empty.py").write_text("", encoding="utf-8")            # 0 symbols, 0 edges -> skip
+    (tmp_path / "impo.py").write_text("import os\n", encoding="utf-8")  # import symbol -> generated
+    slugs = {s["slug"] for s in code_symbols.build_codewiki(str(tmp_path))}
+    assert code_symbols._codewiki_slug("empty.py") not in slugs
+    assert code_symbols._codewiki_slug("impo.py") in slugs
+
+
+@pytest.mark.requires_tree_sitter
+def test_codewiki_source_path_vault_relative(tmp_path):
+    """source_path is vault-relative when the dir is under the vault; the slug stays dir-relative."""
+    from frontmatter import parse as parse_fm
+    vault = tmp_path / "vault"
+    repo = vault / "raw" / "repo"
+    repo.mkdir(parents=True)
+    _write_codewiki_repo(repo)
+    specs = {s["slug"]: s for s in code_symbols.build_codewiki(str(repo), vault=str(vault))}
+    a_slug = code_symbols._codewiki_slug("a.py")  # slug keyed on dir-relative path, unchanged
+    fm, _ = parse_fm(specs[a_slug]["content"])
+    assert fm["source_path"] == "raw/repo/a.py"  # vault-relative (for M7)
+
+
+def test_codewiki_graceful_degrade(tmp_path, monkeypatch):
+    # UNMARKED (no requires_tree_sitter): must run in the tree-sitter-absent CI leg.
+    (tmp_path / "a.py").write_text("def fa():\n    return 1\n", encoding="utf-8")
+    monkeypatch.setattr(code_symbols, "TREE_SITTER_AVAILABLE", False)
+    with pytest.raises(code_symbols.CodeSymbolsUnavailable):
+        code_symbols.build_codewiki(str(tmp_path))

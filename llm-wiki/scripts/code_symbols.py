@@ -14,8 +14,10 @@ Usage (as a library):
 """
 
 import argparse
+import hashlib
 import json
 import os
+import re
 import subprocess
 from collections import deque
 from dataclasses import dataclass
@@ -1043,6 +1045,113 @@ def _impact_table(result: dict) -> str:
     for item in result["impacted"]:
         lines.append(f"| {item['file']} | {' <- '.join(item['path'])} |")
     return "\n".join(lines)
+
+
+# ---------------------------------------------------------------------------
+# Code-wiki generation (deterministic per-file wiki pages under wiki/code/)
+# ---------------------------------------------------------------------------
+
+_CODEWIKI_MARKER = "codewiki"
+
+
+def _slugify(rel: str) -> str:
+    """Lowercase *rel* and collapse each non-[a-z0-9] run (separators included) to a single '-'."""
+    return re.sub(r"[^a-z0-9]+", "-", rel.lower()).strip("-")
+
+
+def _codewiki_slug(rel: str) -> str:
+    """Injective, deterministic wiki slug for a dir-relative source path *rel*.
+
+    ``_slugify`` alone is lossy (``a-b/c.py`` and ``a/b-c.py`` both slugify to ``a-b-c-py``); the
+    8-hex ``sha1`` suffix restores injectivity while the readable prefix aids humans.
+    """
+    digest = hashlib.sha1(rel.encode("utf-8")).hexdigest()[:8]
+    base = _slugify(rel)
+    return f"{base}-{digest}" if base else digest
+
+
+def _codewiki_content(source_path, symbols, deps_out, deps_in, rank) -> str:
+    """Render one deterministic code-wiki page (fixed key order, no volatile fields)."""
+    fm = ["---", "tags: [source]", "type: code", "source_type: code",
+          f"source_path: {json.dumps(source_path)}", f"generated_by: {_CODEWIKI_MARKER}"]
+    if deps_out:
+        fm.append("links:")
+        for target, kind in deps_out:
+            fm.append(f'  - {{target: "{target}", type: "{kind}"}}')
+    else:
+        fm.append("links: []")
+    fm.append("---")
+
+    n_fn = sum(1 for s in symbols if s.kind == "function")
+    n_cls = sum(1 for s in symbols if s.kind == "class")
+    n_dep = len({t for t, _ in deps_out})
+    summary = f"Defines {n_fn} function(s), {n_cls} class(es); depends on {n_dep} module(s)."
+
+    body = ["", summary, "", symbols_outline(symbols).rstrip(), "", "## Dependencies Out", ""]
+    # ``## Dependencies Out`` uses [[<slug>]] wikilinks (graph.py's third pass turns them into
+    # edges) — already filtered to the generated set by the caller, so no pageless target.
+    body += ([f"- [[{target}]] ({kind})" for target, kind in deps_out] or ["_none_"])
+    body += ["", "## Dependencies In", ""]
+    # ``## Dependencies In`` is PLAIN slug text (no [[ ]]) so it creates no spurious reverse edges.
+    body += ([f"- {name} ({kind})" for name, kind in deps_in] or ["_none_"])
+    body += ["", "## Rank", "", f"- repo-map PageRank: {rank:.6f}", ""]
+    return "\n".join(fm) + "\n" + "\n".join(body) + "\n"
+
+
+def build_codewiki(directory: str, vault: str | None = None) -> list[dict]:
+    """Deterministic per-file code-wiki page specs from symbols + graph + repomap.
+
+    Returns a sorted list of ``{"slug", "source_path", "content"}`` specs — one per source file
+    in ``directory`` with at least one symbol (``extract_symbols``, imports included) or one
+    outbound edge; symbol-less, dependency-less and inbound-only files are skipped. Pure and
+    byte-stable (no clock/random; sorted lists; 6-decimal ranks; fixed frontmatter key order), so
+    two calls on an unchanged tree return identical specs. ``links:`` and the ``## Dependencies
+    Out`` wikilinks are filtered to targets in the generated set. Raises ``CodeSymbolsUnavailable``
+    when tree-sitter is absent.
+    """
+    _require_tree_sitter()
+    graph = build_codegraph(directory)
+    ranks = build_repomap(directory)["ranks"]
+
+    outbound: dict[str, set] = {}
+    inbound: dict[str, set] = {}
+    for src, dst, kind, _res in graph["edges"]:
+        if kind in ("imports", "references"):
+            outbound.setdefault(src, set()).add((dst, kind))
+            inbound.setdefault(dst, set()).add((src, kind))
+
+    symbols_by_file: dict[str, list] = {}
+    generated: set = set()
+    for rel in graph["files"]:
+        syms = extract_symbols(os.path.join(directory, rel))
+        symbols_by_file[rel] = syms
+        if syms or outbound.get(rel):
+            generated.add(rel)
+
+    vroot = os.path.realpath(vault) if vault else None
+    specs: list[dict] = []
+    for rel in graph["files"]:
+        if rel not in generated:
+            continue
+        source_path = rel
+        if vroot:
+            abs_path = os.path.realpath(os.path.join(directory, rel))
+            if abs_path.startswith(vroot + os.sep):
+                source_path = os.path.relpath(abs_path, vroot)
+
+        deps_out = sorted(
+            (_codewiki_slug(dst), kind)
+            for dst, kind in outbound.get(rel, set())
+            if dst in generated
+        )
+        deps_in = sorted(
+            (_codewiki_slug(src), kind) for src, kind in inbound.get(rel, set())
+        )
+        content = _codewiki_content(
+            source_path, symbols_by_file[rel], deps_out, deps_in, ranks.get(rel, 0.0)
+        )
+        specs.append({"slug": _codewiki_slug(rel), "source_path": source_path, "content": content})
+    return specs
 
 
 def main(argv=None):
