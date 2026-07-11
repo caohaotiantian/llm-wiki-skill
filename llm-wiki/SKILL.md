@@ -669,7 +669,7 @@ python <skill-dir>/scripts/index.py query <vault-path> --symbol parse_wiki_page 
 python <skill-dir>/scripts/index.py query <vault-path> --symbol parse --kind function --json   # restrict to a kind; JSON output
 ```
 
-The match is an exact name **or** a literal substring (LIKE metacharacters are escaped, so a snake_case name like `get_provider` is matched literally, not as a wildcard), with exact matches ordered first; `--kind` filters to `function`/`class`/`method`/`import`. `--symbol` and a free-text query are **mutually exclusive**, and `--kind` requires `--symbol`. Symbols come from any indexed page carrying a `source_path` and a `## Symbols` section — the `codewiki` pages are the deterministic producer. The table is populated at index time (an unconditional per-page delete then a re-insert, cascading on page delete) and needs `tree-sitter` only to *generate* the pages, not to *query* them.
+The match is an exact name **or** a literal substring (LIKE metacharacters are escaped, so a snake_case name like `get_provider` is matched literally, not as a wildcard), with exact matches ordered first; `--kind` filters to `function`/`class`/`method`/`import`. `--symbol` and a free-text query are **mutually exclusive**, `--kind` requires `--symbol`, and the hybrid-only flags (`--type`/`--tag`/`--expand`/`--expand-thorough`) are rejected with `--symbol` rather than silently ignored. Symbols come from any indexed page carrying a `source_path` and a `## Symbols` section — the `codewiki` pages are the deterministic producer. The table is populated at index time (an unconditional per-page delete then a re-insert, cascading on page delete) and needs `tree-sitter` only to *generate* the pages, not to *query* them.
 
 ### Text Chunking
 

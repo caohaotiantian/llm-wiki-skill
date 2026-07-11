@@ -5,6 +5,7 @@ import sys
 import os
 import hashlib
 import tempfile
+import json
 import pytest
 from pathlib import Path
 from unittest.mock import MagicMock, patch
@@ -1103,19 +1104,19 @@ def test_upsert_page_no_source_path_deletes_but_no_insert():
 # query --symbol CLI (M9)
 # ---------------------------------------------------------------------------
 
-def test_main_symbol_path_calls_cmd_symbol(tmp_path):
-    """AC-6(i): --symbol runs the symbol path (not cmd_query) and skips get_provider."""
+def test_main_symbol_path_calls_cmd_symbol(tmp_path, capsys):
+    """AC-6(i): --symbol runs the symbol path (not cmd_query), skips get_provider, JSON parses."""
     vault = _make_vault(tmp_path, {"a.md": "---\ntags: [source]\n---\n\n# A\n"})
     argv = ["index.py", "query", str(vault), "--symbol", "login",
             "--kind", "function", "--json"]
     import index
     provider_spy = MagicMock()
+    rows = [{"page_slug": "p", "file_path": "a/b.py",
+             "name": "login", "kind": "function", "line": 40}]
     with patch.object(sys, "argv", argv), \
          patch("index.get_db_client", return_value=_mock_db()), \
          patch("index.get_provider", provider_spy), \
-         patch("index.search_symbol_rows",
-               return_value=[{"page_slug": "p", "file_path": "a/b.py",
-                              "name": "login", "kind": "function", "line": 40}]) as mock_ss, \
+         patch("index.search_symbol_rows", return_value=rows) as mock_ss, \
          patch("index.cmd_query") as mock_cq:
         index.main()
 
@@ -1125,6 +1126,23 @@ def test_main_symbol_path_calls_cmd_symbol(tmp_path):
     assert call_kwargs.get("kind") == "function"
     provider_spy.assert_not_called()   # pure SQL lookup — no embedding model
     mock_cq.assert_not_called()        # not the hybrid path
+    # AC-6(i): --json output parses to the list of {file_path, line, kind, ...}
+    parsed = json.loads(capsys.readouterr().out)
+    assert parsed == rows
+
+
+@pytest.mark.parametrize("extra", [
+    ["--type", "code"], ["--tag", "source"], ["--expand"], ["--expand-thorough"],
+])
+def test_main_symbol_rejects_hybrid_flags(tmp_path, extra):
+    """The hybrid-only flags are an error with --symbol (not silently ignored)."""
+    vault = _make_vault(tmp_path, {"a.md": "---\ntags: [source]\n---\n\n# A\n"})
+    argv = ["index.py", "query", str(vault), "--symbol", "login"] + extra
+    import index
+    with patch.object(sys, "argv", argv), \
+         patch("index.get_db_client", return_value=_mock_db()):
+        with pytest.raises(SystemExit):
+            index.main()
 
 
 def test_main_symbol_and_query_mutually_exclusive(tmp_path):

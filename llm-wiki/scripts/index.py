@@ -915,6 +915,11 @@ def main():
                 parser.error("provide exactly one of QUERY_TEXT or --symbol")
             if args.kind is not None and args.symbol is None:
                 parser.error("--kind requires --symbol")
+            if args.symbol is not None and (
+                args.type is not None or args.tag is not None
+                or args.expand or args.expand_thorough
+            ):
+                parser.error("--symbol does not support --type/--tag/--expand/--expand-thorough (hybrid-search only)")
             if args.symbol is not None:
                 cmd_symbol(db, args.symbol, kind=args.kind, as_json=args.json_output)
             else:
