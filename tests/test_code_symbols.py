@@ -997,3 +997,120 @@ def test_codewiki_graceful_degrade(tmp_path, monkeypatch):
     monkeypatch.setattr(code_symbols, "TREE_SITTER_AVAILABLE", False)
     with pytest.raises(code_symbols.CodeSymbolsUnavailable):
         code_symbols.build_codewiki(str(tmp_path))
+
+
+# --- M8 Phase 2: write_codewiki + CLI ---------------------------------------
+
+def _hash_dir(d):
+    import hashlib as _h
+    out = {}
+    for p in sorted(d.rglob("*.md")):
+        out[p.name] = _h.sha256(p.read_bytes()).hexdigest()
+    return out
+
+
+@pytest.mark.requires_tree_sitter
+def test_write_codewiki_writes_pages(tmp_path):
+    repo = tmp_path / "repo"; repo.mkdir(); _write_codewiki_repo(repo)
+    vault = tmp_path / "vault"; (vault / "wiki").mkdir(parents=True)
+    result = code_symbols.write_codewiki(str(repo), str(vault))
+    code_dir = vault / "wiki" / "code"
+    a_slug = code_symbols._codewiki_slug("a.py")
+    assert (code_dir / f"{a_slug}.md").exists()
+    assert set(result) >= {"written", "pruned", "skipped", "count"}
+    assert result["count"] == 2
+    assert not (code_dir / ".codewiki-manifest.json").exists()  # marker authority, no manifest
+
+
+@pytest.mark.requires_tree_sitter
+def test_write_codewiki_idempotent(tmp_path):
+    repo = tmp_path / "repo"; repo.mkdir(); _write_codewiki_repo(repo)
+    vault = tmp_path / "vault"; (vault / "wiki").mkdir(parents=True)
+    code_symbols.write_codewiki(str(repo), str(vault))
+    before = _hash_dir(vault / "wiki" / "code")
+    code_symbols.write_codewiki(str(repo), str(vault))
+    assert _hash_dir(vault / "wiki" / "code") == before  # byte-identical re-run
+
+
+@pytest.mark.requires_tree_sitter
+def test_write_codewiki_marker_sweep_prune(tmp_path):
+    repo = tmp_path / "repo"; repo.mkdir(); _write_codewiki_repo(repo)
+    (repo / "c.py").write_text("def fc():\n    return 3\n", encoding="utf-8")
+    vault = tmp_path / "vault"; (vault / "wiki").mkdir(parents=True)
+    code_symbols.write_codewiki(str(repo), str(vault))
+    c_slug = code_symbols._codewiki_slug("c.py")
+    assert (vault / "wiki" / "code" / f"{c_slug}.md").exists()
+    (repo / "c.py").unlink()  # source vanishes
+    result = code_symbols.write_codewiki(str(repo), str(vault))  # no manifest anywhere
+    assert not (vault / "wiki" / "code" / f"{c_slug}.md").exists()  # marker sweep pruned it
+    assert f"{c_slug}.md" in [os.path.basename(p) for p in result["pruned"]]
+
+
+@pytest.mark.requires_tree_sitter
+def test_write_codewiki_no_clobber(tmp_path):
+    repo = tmp_path / "repo"; repo.mkdir(); _write_codewiki_repo(repo)
+    vault = tmp_path / "vault"; (vault / "wiki" / "code").mkdir(parents=True)
+    (vault / "wiki" / "notes.md").write_text("# Human note\n", encoding="utf-8")
+    keep = vault / "wiki" / "code" / "keep.md"
+    keep.write_text("# Hand-authored, no marker\n", encoding="utf-8")  # unmarked
+    result = code_symbols.write_codewiki(str(repo), str(vault))
+    assert (vault / "wiki" / "notes.md").read_text() == "# Human note\n"  # untouched
+    assert keep.read_text() == "# Hand-authored, no marker\n"  # not overwritten/deleted
+    assert "keep.md" in [os.path.basename(p) for p in result["skipped"]]
+
+
+@pytest.mark.requires_tree_sitter
+def test_write_codewiki_graph_integration(tmp_path):
+    import graph
+    repo = tmp_path / "repo"; repo.mkdir(); _write_codewiki_repo(repo)  # a imports+calls b
+    vault = tmp_path / "vault"; (vault / "wiki").mkdir(parents=True)
+    code_symbols.write_codewiki(str(repo), str(vault))
+    a_slug = code_symbols._codewiki_slug("a.py")
+    b_slug = code_symbols._codewiki_slug("b.py")
+    (vault / "wiki" / "topic.md").write_text(
+        f"---\ntags: [concept]\n---\n\n# Topic\n\nSee [[{a_slug}]] for the auth code.\n",
+        encoding="utf-8",
+    )
+    g = graph.build_graph(vault)
+    # (a) code->code imports edge
+    assert g.has_edge(a_slug, b_slug)
+    assert "imports" in g.edges[a_slug, b_slug]["link_types"]
+    # (b) human->code edge
+    assert g.has_edge("topic", a_slug)
+    # (c) no spurious reverse edge (Dependencies In is plain text)
+    assert not g.has_edge(b_slug, a_slug)
+    # (d) no pageless placeholder node (every node is a real page)
+    assert all(g.nodes[n].get("node_type") != "default" for n in g.nodes)
+
+
+@pytest.mark.requires_tree_sitter
+def test_codewiki_cli(tmp_path, capsys):
+    repo = tmp_path / "repo"; repo.mkdir(); _write_codewiki_repo(repo)
+    vault = tmp_path / "vault"; (vault / "wiki").mkdir(parents=True)
+    code_symbols.main([str(repo), "codewiki", "--out", str(vault), "--json"])
+    out = json.loads(capsys.readouterr().out)
+    assert out["count"] == 2
+    a_slug = code_symbols._codewiki_slug("a.py")
+    assert (vault / "wiki" / "code" / f"{a_slug}.md").exists()
+
+
+def test_codewiki_cli_requires_out(tmp_path):
+    """codewiki without --out errors via parser.error (SystemExit 2)."""
+    repo = tmp_path / "repo"; repo.mkdir(); _write_codewiki_repo(repo)
+    with pytest.raises(SystemExit) as exc:
+        code_symbols.main([str(repo), "codewiki"])
+    assert exc.value.code == 2
+
+
+@pytest.mark.requires_tree_sitter
+def test_write_codewiki_no_clobber_at_generated_slug(tmp_path):
+    """An UNMARKED human file squatting a generated slug is preserved, skipped, not written."""
+    repo = tmp_path / "repo"; repo.mkdir(); _write_codewiki_repo(repo)
+    vault = tmp_path / "vault"; (vault / "wiki" / "code").mkdir(parents=True)
+    a_slug = code_symbols._codewiki_slug("a.py")
+    squat = vault / "wiki" / "code" / f"{a_slug}.md"
+    squat.write_text("# Human file at a generated slug, no marker\n", encoding="utf-8")
+    result = code_symbols.write_codewiki(str(repo), str(vault))
+    assert squat.read_text() == "# Human file at a generated slug, no marker\n"  # preserved
+    assert str(squat) in result["skipped"]
+    assert str(squat) not in result["written"]

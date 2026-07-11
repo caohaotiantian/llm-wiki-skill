@@ -1154,6 +1154,69 @@ def build_codewiki(directory: str, vault: str | None = None) -> list[dict]:
     return specs
 
 
+def _is_codewiki_page(path: str) -> bool:
+    """True if the markdown file at *path* carries the ``generated_by: codewiki`` marker."""
+    from frontmatter import parse as _parse_fm
+    try:
+        with open(path, encoding="utf-8") as f:
+            fm, _ = _parse_fm(f.read())
+    except (OSError, ValueError):
+        return False
+    return isinstance(fm, dict) and fm.get("generated_by") == _CODEWIKI_MARKER
+
+
+def write_codewiki(directory: str, vault: str) -> dict:
+    """Write per-file code-wiki pages under ``<vault>/wiki/code/`` and prune stale generated pages.
+
+    The ``generated_by: codewiki`` frontmatter marker is the sole authority (no manifest): each
+    spec is written (skipping an on-disk file of the same name that lacks the marker — a human
+    file), then an unconditional sweep deletes marked pages not in the current set (prunes
+    vanished-source and crash-orphan pages) and reports every unmarked file it leaves intact.
+    Returns ``{"written", "pruned", "skipped", "count"}`` — ``written`` is the set of pages
+    (re)written this run (every generated page, since the content is byte-stable, not just changed
+    ones); ``pruned`` the deleted stale pages; ``skipped`` the unmarked human files left intact.
+    Raises ``CodeSymbolsUnavailable`` when tree-sitter is absent.
+    """
+    from frontmatter import atomic_write as _atomic_write
+
+    _require_tree_sitter()
+    specs = build_codewiki(directory, vault=vault)
+    code_dir = os.path.join(vault, "wiki", "code")
+    os.makedirs(code_dir, exist_ok=True)
+
+    current = {spec["slug"] for spec in specs}
+    written: list[str] = []
+    skipped: list[str] = []
+    for spec in specs:
+        path = os.path.join(code_dir, spec["slug"] + ".md")
+        if os.path.exists(path) and not _is_codewiki_page(path):
+            skipped.append(path)  # a human file at a generated slug (disjoint by sha1 — defensive)
+            continue
+        _atomic_write(path, spec["content"])
+        written.append(path)
+
+    pruned: list[str] = []
+    for name in sorted(os.listdir(code_dir)):
+        if not name.endswith(".md"):
+            continue
+        path = os.path.join(code_dir, name)
+        if not os.path.isfile(path):
+            continue  # a directory named "*.md" is not a page
+        marked = _is_codewiki_page(path)
+        if marked and name[:-3] not in current:
+            os.remove(path)
+            pruned.append(path)
+        elif not marked and path not in skipped:
+            skipped.append(path)  # a human file under wiki/code/ — left intact, reported
+
+    return {
+        "written": sorted(written),
+        "pruned": sorted(pruned),
+        "skipped": sorted(skipped),
+        "count": len(specs),
+    }
+
+
 def main(argv=None):
     parser = argparse.ArgumentParser(
         description="Code symbol tools: ranked repo map, import-aware code graph, "
@@ -1161,12 +1224,17 @@ def main(argv=None):
     )
     parser.add_argument("directory", help="Directory to scan for source files")
     parser.add_argument(
-        "command", choices=["repomap", "codegraph", "impact"], help="Operation to run"
+        "command", choices=["repomap", "codegraph", "impact", "codewiki"], help="Operation to run"
     )
     parser.add_argument(
         "--json",
         action="store_true",
         help="Emit JSON instead of a markdown table",
+    )
+    parser.add_argument(
+        "--out",
+        metavar="VAULT",
+        help="(codewiki) vault path to generate wiki/code/ pages into",
     )
     parser.add_argument(
         "--changed",
@@ -1187,6 +1255,17 @@ def main(argv=None):
     elif args.command == "codegraph":
         graph = build_codegraph(args.directory)
         print(_codegraph_json(graph) if args.json else _codegraph_table(graph))
+    elif args.command == "codewiki":
+        if not args.out:
+            parser.error("codewiki requires --out VAULT")
+        result = write_codewiki(args.directory, args.out)
+        if args.json:
+            print(json.dumps(result, indent=2))
+        else:
+            print(
+                f"codewiki: {result['count']} page(s) written, "
+                f"{len(result['pruned'])} pruned, {len(result['skipped'])} skipped"
+            )
     else:
         if args.changed and args.since:
             parser.error("impact: pass either --changed FILE... or --since, not both")
