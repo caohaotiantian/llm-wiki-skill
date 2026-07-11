@@ -20,7 +20,9 @@ from db_ops import (
     replace_tags,
     search_keyword_rows,
     search_hybrid_rows,
+    search_symbol_rows,
     _type_tag_predicate,
+    _like_escape,
 )
 
 
@@ -325,3 +327,52 @@ def test_search_hybrid_rows_unfiltered_byte_identical():
     assert sql == db_ops._HYBRID_SQL
     # ... and that constant is frozen byte-for-byte to the original literal.
     assert hashlib.sha256(sql.encode()).hexdigest() == GOLDEN_NOFILTER_HYBRID_SHA256
+
+
+# ---------------------------------------------------------------------------
+# Tests — symbol search (M9)
+# ---------------------------------------------------------------------------
+
+def test_like_escape():
+    # Backslash escaped first, then % and _ .
+    assert _like_escape("get_provider") == "get\\_provider"
+    assert _like_escape("a%b") == "a\\%b"
+    assert _like_escape("a\\b") == "a\\\\b"
+    assert _like_escape("plain") == "plain"
+
+
+def test_search_symbol_rows_exact_and_substring():
+    db = MockDb()
+    db.push_query_result([{"page_slug": "p", "file_path": "a/b.py",
+                           "name": "login", "kind": "function", "line": 40}])
+    rows = search_symbol_rows(db, "login")
+    assert rows[0]["file_path"] == "a/b.py"
+
+    method, sql, params = db.calls[0]
+    assert method == "query"
+    assert "name = $1" in sql
+    assert "name ILIKE $2 ESCAPE" in sql
+    assert "ORDER BY (name = $1) DESC" in sql
+    assert "AND kind" not in sql
+    # exact name bound to $1, escaped %substring% to $2, default limit last
+    assert params == ["login", "%login%", 20]
+
+
+def test_search_symbol_rows_escapes_snakecase():
+    db = MockDb()
+    db.push_query_result([])
+    search_symbol_rows(db, "get_provider")
+    params = db.calls[0][2]
+    # the underscore is escaped so it is a literal substring, not a LIKE wildcard
+    assert params[0] == "get_provider"
+    assert params[1] == "%get\\_provider%"
+
+
+def test_search_symbol_rows_kind_filter():
+    db = MockDb()
+    db.push_query_result([])
+    search_symbol_rows(db, "login", kind="function", limit=5)
+    sql = db.calls[0][1]
+    params = db.calls[0][2]
+    assert "AND kind = $3" in sql
+    assert params == ["login", "%login%", "function", 5]

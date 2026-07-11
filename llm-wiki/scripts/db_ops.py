@@ -261,3 +261,36 @@ def search_hybrid_rows(
     rows = db.query(sql, params)
     rows.sort(key=lambda r: r.get("score", 0), reverse=True)
     return rows[:limit]
+
+
+def _like_escape(s: str) -> str:
+    """Escape the LIKE metacharacters so a name is matched as a literal substring.
+
+    Backslash is escaped first (it is the escape character), then ``%`` and ``_``.
+    Used with ``ILIKE $n ESCAPE '\\'`` so a snake_case name like ``get_provider``
+    does not treat ``_`` as a single-character wildcard.
+    """
+    return s.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
+
+
+def search_symbol_rows(
+    db: Any, name: str, kind: str | None = None, limit: int = 20
+) -> list[dict]:
+    """Look up code symbols by name: exact match OR literal substring (M9).
+
+    Returns ``{page_slug, file_path, name, kind, line}`` rows, exact-name matches
+    first. The substring is a literal ``ILIKE`` (metacharacters escaped), which is
+    pg_trgm-optional — accelerated by the trgm GIN index when present, a plain scan
+    otherwise, and never errors without pg_trgm.
+    """
+    params: list = [name, "%" + _like_escape(name) + "%"]
+    sql = (
+        "SELECT page_slug, file_path, name, kind, line FROM code_symbols "
+        "WHERE (name = $1 OR name ILIKE $2 ESCAPE '\\')"
+    )
+    if kind is not None:
+        params.append(kind)
+        sql += f" AND kind = ${len(params)}"
+    params.append(limit)
+    sql += f" ORDER BY (name = $1) DESC, name LIMIT ${len(params)}"
+    return db.query(sql, params)
