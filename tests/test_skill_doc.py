@@ -121,6 +121,16 @@ def test_schema_documents_codewiki_pages():
     assert "codewiki" in text
 
 
+def test_skill_documents_deferred_extension_points():
+    text = _skill_text()
+
+    # The two deliberately-not-built extension seams are documented (absent pre-disposition):
+    # compiler-precise SCIP consumption + the symbol-granular DB table.
+    assert "SCIP" in text
+    assert "index.scip" in text
+    assert "symbol-granular" in text
+
+
 def test_skill_documents_m5_query_filters():
     text = _skill_text()
 
