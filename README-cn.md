@@ -60,6 +60,8 @@ my-wiki/
 - **通用来源摄取** — 原生读取任意常见语法的代码、配置与标记文件（`.py`、`.ts/.tsx`、`.go`、`.rs`、`.java`、`.sql`、`.toml`、`.proto`、`.vue`、`.rst` 等），无需提取工具；任意文本文件均可摄取；疑似机密文件（`.env`、私钥、凭据）会被跳过并给出警告
 - **代码结构与仓库地图** — 可选的 `tree-sitter` 层，为已摄入的代码添加逐文件的 `## Symbols` 大纲（涵盖 10 种语言的函数、类、方法与导入），并提供 Aider 风格的排名仓库地图（`code_symbols.py <dir> repomap`，支持 `--json`）。完全可选——未安装 `tree-sitter` 时，摄取降级为普通原生透传
 - **跨文件依赖图与变更影响分析** — 同一个可选的 `tree-sitter` 层构建具备导入感知（import-aware）的跨文件依赖图，包含类型化的边（`code_symbols.py <dir> codegraph`，支持 `--json`），并回答变更影响查询——哪些文件传递性地依赖于某处改动（`code_symbols.py <dir> impact --changed <files>` 或 `--since`）。解析对 Python/JS/TS/TSX 采用导入感知（其余六种语言沿用基于名称的边），是近似的而非编译器级精确；`resolution_rate` 诊断指标会显示解析成功的比例
+- **代码即可浏览的 wiki 页面** — `code_symbols.py <dir> codewiki --out <vault>` 将逐文件分析（符号、类型化依赖边、PageRank）持久化为确定性的 `wiki/code/*.md` 页面，使 wiki 图谱、混合索引与检索得以覆盖代码结构，而不仅是散文。可重新生成且自动清理；人工页面可用裸 `[[<code-slug>]]` wikilink 链接到代码
+- **符号检索** — 代码索引后，`query <vault> --symbol NAME [--kind]` 按名称查找函数／类／方法／导入并返回其 `file:line`（及 kind）——一种精确或字面子串的结构化查找，区别于语义检索，且无需嵌入模型
 - **可选 MineRU 集成** — 从 PDF、DOCX、图片等格式提取文本。自动检测 OCR；支持 `--ocr` / `--no-ocr` 覆盖、`--fast`（CPU pipeline 后端）、`--start`/`--end`（按页范围）
 - **周期性扫描** — 检测新增、失败、低质量或已变更的来源，自动重试
 - **链接验证** — 检测别名不匹配（`[[别名]]` 应为 `[[文件名|别名]]`）和缺失的链接目标。自动修复将别名重写为正确的管道语法，保留显示文本和标题锚点。在摄入后验证和检查时运行。
