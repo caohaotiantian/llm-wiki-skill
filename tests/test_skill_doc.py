@@ -105,6 +105,22 @@ def test_schema_documents_stale_page_anchors():
     assert "stale_pages" in text
 
 
+def test_skill_documents_m8_codewiki():
+    text = _skill_text()
+
+    # The code-wiki generation command + its namespace. Both absent from the pre-M8
+    # SKILL.md, so they gate the M8 documentation.
+    assert "codewiki" in text
+    assert "wiki/code/" in text
+
+
+def test_schema_documents_codewiki_pages():
+    text = _schema_text()
+
+    # schema.md must document the generated code-wiki page family (token absent pre-M8).
+    assert "codewiki" in text
+
+
 def test_skill_documents_m5_query_filters():
     text = _skill_text()
 

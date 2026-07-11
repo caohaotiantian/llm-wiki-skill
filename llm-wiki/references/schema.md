@@ -175,6 +175,16 @@ Key events in chronological order (if relevant).
 
 Created for each ingested source. Lives in `wiki/sources/`.
 
+> **`wiki/sources/` vs `wiki/code/`.** Source Summary pages here are **human-authored**. Separately,
+> `code_symbols.py codewiki` auto-generates a per-file code page under **`wiki/code/`**, marked
+> `generated_by: codewiki` and `type: code`, from the tree-sitter symbol/graph analysis (symbols,
+> typed dependency `links:`, rank). Those pages are **regenerable artifacts** owned by `codewiki` —
+> do not hand-edit them; regenerate instead. They carry `source_path` (so `stale_pages` tracks their
+> freshness **when the source tree is ingested under the vault's `raw/`** — the only `source_path`
+> form it tracks) but omit `created`/`updated` (byte-identical regeneration). Keep human source summaries
+> in `wiki/sources/`; the two source-typed families are distinguished by directory + the
+> `generated_by` marker.
+
 ```markdown
 ---
 aliases: []

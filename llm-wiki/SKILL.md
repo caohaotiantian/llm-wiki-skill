@@ -647,6 +647,17 @@ Resolution is **import-aware for Python, JavaScript, TypeScript, and TSX**; the 
 
 Enable with `pip install tree-sitter tree-sitter-language-pack`. The dependency is optional and isolated: `code_symbols.py` is its only importer. Without it, ingest degrades to the plain native passthrough (the `## Symbols` section is simply absent) and the core pipeline is unaffected.
 
+#### Code-wiki generation: make code structure first-class in the wiki
+
+`repomap`/`codegraph` answer code questions on the CLI, but their graph is a silo with only code nodes. `codewiki` **persists** the per-file analysis as browsable wiki pages, so `graph.py`, `index`, and `query` see code structure too:
+
+```bash
+python <skill-dir>/scripts/code_symbols.py <source-dir> codewiki --out <vault-path>          # write wiki/code/*.md
+python <skill-dir>/scripts/code_symbols.py <source-dir> codewiki --out <vault-path> --json    # + a {written,pruned,skipped,count} report
+```
+
+It generates one **deterministic** page per source file that defines or imports something (a symbol-less, dependency-less file such as a bare `__init__.py` is skipped) under `wiki/code/` (`type: code`, `source_type: code`, `generated_by: codewiki`, a `source_path`, `links:` typed dependency edges, and `## Symbols` / `## Dependencies Out` / `## Dependencies In` / `## Rank` sections) — byte-identical on re-run. Once the pages are under `wiki/`, `graph.py build_graph` includes their **code→code** dependency edges (so `neighbors`/`path`/`centrality` span code structure `codegraph` cannot), the hybrid `index`/`query` retrieve them (isolate with `query --type code`, or exclude with `--type concept`), and a human page can link to code with a **bare** `[[<code-slug>]]` wikilink (a path-qualified `[[wiki/code/…]]` produces a dangling node — `graph.py` keys pages by bare stem). `wiki/code/` is codewiki-owned: the tool writes/prunes only pages carrying the `generated_by: codewiki` marker (a hand-authored file there is never overwritten), so regeneration is safe and prunes vanished sources. Because generated pages carry `source_path`, `stale_pages` flags them for regeneration when their source changes — **provided the source tree is ingested under the vault's `raw/`** (the only `source_path` form `stale_pages` tracks); a source dir outside the vault gets no freshness tracking. Regenerable: if `lint_links --fix` injects a `## Referenced by` block, a `codewiki` re-run resets the page to canonical form. Requires the same optional `tree-sitter` stack as `repomap`/`codegraph`.
+
 ### Text Chunking
 
 `scripts/chunking.py` splits pages into ~300-word chunks with 50-word overlap for embedding. Page-aware mode separates compiled truth from timeline. Used internally by `index.py` — agents rarely call this directly.
