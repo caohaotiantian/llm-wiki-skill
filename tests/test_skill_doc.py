@@ -124,11 +124,21 @@ def test_schema_documents_codewiki_pages():
 def test_skill_documents_deferred_extension_points():
     text = _skill_text()
 
-    # The two deliberately-not-built extension seams are documented (absent pre-disposition):
-    # compiler-precise SCIP consumption + the symbol-granular DB table.
+    # The still-not-built SCIP seam remains documented.
     assert "SCIP" in text
     assert "index.scip" in text
-    assert "symbol-granular" in text
+
+    # M9 shipped the symbol-granular DB table, so the "deliberately not built" claim
+    # for it must be gone — the load-bearing doc must not both ship and disclaim it.
+    assert "waits for a concrete symbol-query workload" not in text
+
+
+def test_skill_documents_m9_symbol_query():
+    text = _skill_text()
+
+    # The shipped symbol-lookup CLI (absent from the pre-M9 SKILL.md).
+    assert "query --symbol" in text
+    assert "--kind" in text
 
 
 def test_skill_documents_m5_query_filters():
