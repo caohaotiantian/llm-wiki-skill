@@ -737,12 +737,50 @@ def _upsert_page(db: DbClient, page: WikiPage, provider: EmbeddingProvider, use_
             [page.slug, tag],
         ))
 
+    # Delete old code symbols (unconditional, like the deletes above — so a re-index
+    # of any page clears stale symbols regardless of whether it still carries any)
+    statements.append(("DELETE FROM code_symbols WHERE page_slug = $1", [page.slug]))
+
+    # Insert new code symbols, only for a page that carries a source_path (for the
+    # file:line output) and a parsed ## Symbols outline
+    source_path = page.frontmatter.get("source_path")
+    if source_path:
+        for name, kind, line in _parse_symbols_outline(page.compiled_truth):
+            statements.append((
+                "INSERT INTO code_symbols (page_slug, file_path, name, kind, line) "
+                "VALUES ($1, $2, $3, $4, $5)",
+                [page.slug, source_path, name, kind, line],
+            ))
+
     db.batch(statements)
 
 
 def _parse_timeline_dates(timeline_text: str) -> list[str]:
     """Extract YYYY-MM-DD dates from timeline entry lines."""
     return re.findall(r"^-\s+(\d{4}-\d{2}-\d{2})", timeline_text, re.MULTILINE)
+
+
+_SYMBOL_LINE_RE = re.compile(r"^-\s+(.+?)\s+\((\w+),\s*line\s+(\d+)\)\s*$", re.MULTILINE)
+
+
+def _parse_symbols_outline(text: str) -> list[tuple[str, str, int]]:
+    """Parse the ``## Symbols`` outline of a page body into (name, kind, line) rows.
+
+    Each symbol line has the form ``- <name> (<kind>, line <n>)`` (the format
+    ``code_symbols.symbols_outline`` emits).  The name capture is permissive so
+    dotted import names (e.g. ``os.path``) survive; malformed lines yield no row.
+    Only the ``## Symbols`` section is scanned, so prose elsewhere cannot match.
+    Returns ``[(name, kind, line), ...]`` in document order.
+    """
+    section = re.search(
+        r"^##\s+Symbols\s*$(.*?)(?=^##\s|\Z)", text, re.MULTILINE | re.DOTALL
+    )
+    if not section:
+        return []
+    return [
+        (name, kind, int(line))
+        for name, kind, line in _SYMBOL_LINE_RE.findall(section.group(1))
+    ]
 
 
 def _annotate_staleness(db: DbClient, rows: list[dict]) -> None:

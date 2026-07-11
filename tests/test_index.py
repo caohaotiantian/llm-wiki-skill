@@ -26,6 +26,7 @@ from index import (
     cmd_verify,
     _annotate_staleness,
     _parse_timeline_dates,
+    _parse_symbols_outline,
     _get_db_embedding_dim,
     _migrate_embedding_dim,
     _average_embeddings,
@@ -996,3 +997,81 @@ def test_cmd_rebuild_no_begin_commit():
     db.begin.assert_not_called()
     db.commit.assert_not_called()
     db.rollback.assert_not_called()
+
+
+# ---------------------------------------------------------------------------
+# Symbol outline parsing + code_symbols population (M9)
+# ---------------------------------------------------------------------------
+
+def test_parse_symbols_outline_wellformed():
+    section = "## Symbols\n\n- login (function, line 40)\n- User (class, line 12)\n"
+    assert _parse_symbols_outline(section) == [
+        ("login", "function", 40),
+        ("User", "class", 12),
+    ]
+
+
+def test_parse_symbols_outline_dotted_import():
+    # Import names keep dots (_normalize_import_name strips quotes/brackets, not dots),
+    # so the permissive name capture must not drop them.
+    section = "## Symbols\n\n- os.path (import, line 3)\n"
+    assert _parse_symbols_outline(section) == [("os.path", "import", 3)]
+
+
+def test_parse_symbols_outline_ignores_malformed():
+    section = (
+        "## Symbols\n\n"
+        "- login (function, line 40)\n"
+        "- foo\n"                       # no (kind, line N) tail
+        "just prose here\n"
+        "- bar (function)\n"            # missing line
+    )
+    assert _parse_symbols_outline(section) == [("login", "function", 40)]
+
+
+def test_parse_symbols_outline_no_section():
+    assert _parse_symbols_outline("# Title\n\nNo symbols section here.") == []
+
+
+def _symbol_page(source_path=None, body="## Symbols\n\n- login (function, line 40)\n"):
+    fm = {"tags": ["source"], "type": "code"}
+    if source_path is not None:
+        fm["source_path"] = source_path
+    return WikiPage(
+        slug="mod-a-b",
+        path=Path("/tmp/mod-a-b.md"),
+        title="a/b.py",
+        page_type="code",
+        compiled_truth=body,
+        timeline="",
+        frontmatter=fm,
+        content_hash="h",
+        raw_content="---\n---\n\n" + body,
+        links=[],
+        tags=["source"],
+    )
+
+
+def test_upsert_page_populates_code_symbols():
+    db = _mock_db()
+    db.batch = MagicMock(return_value=[])
+    _upsert_page(db, _symbol_page(source_path="a/b.py"), NullProvider(), use_vectors=False)
+
+    statements = db.batch.call_args[0][0]
+    sqls = [s[0] for s in statements]
+    assert any("DELETE FROM code_symbols WHERE page_slug = $1" in s for s in sqls)
+    inserts = [s for s in statements if "INSERT INTO code_symbols" in s[0]]
+    assert len(inserts) == 1
+    assert inserts[0][1] == ["mod-a-b", "a/b.py", "login", "function", 40]
+
+
+def test_upsert_page_no_source_path_deletes_but_no_insert():
+    db = _mock_db()
+    db.batch = MagicMock(return_value=[])
+    # A plain doc page with no source_path — the DELETE always runs, but no INSERT.
+    _upsert_page(db, _symbol_page(source_path=None), NullProvider(), use_vectors=False)
+
+    statements = db.batch.call_args[0][0]
+    sqls = [s[0] for s in statements]
+    assert any("DELETE FROM code_symbols WHERE page_slug = $1" in s for s in sqls)
+    assert not any("INSERT INTO code_symbols" in s for s in sqls)
