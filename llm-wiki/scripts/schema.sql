@@ -87,3 +87,21 @@ CREATE TABLE IF NOT EXISTS timeline_entries (
 );
 
 CREATE INDEX IF NOT EXISTS timeline_page_date_idx ON timeline_entries (page_slug, entry_date DESC);
+
+CREATE TABLE IF NOT EXISTS code_symbols (
+    id          BIGSERIAL PRIMARY KEY,
+    page_slug   TEXT NOT NULL REFERENCES pages(slug) ON DELETE CASCADE,
+    file_path   TEXT NOT NULL,
+    name        TEXT NOT NULL,
+    kind        TEXT NOT NULL,
+    line        INT NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS code_symbols_page_idx ON code_symbols (page_slug);
+CREATE INDEX IF NOT EXISTS code_symbols_name_idx ON code_symbols (name);
+DO $$
+BEGIN
+    CREATE INDEX IF NOT EXISTS code_symbols_name_trgm_idx ON code_symbols USING GIN (name gin_trgm_ops);
+EXCEPTION WHEN OTHERS THEN
+    RAISE NOTICE 'pg_trgm index skipped for code_symbols — not available in this environment';
+END $$;
