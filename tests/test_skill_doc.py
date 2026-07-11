@@ -7,9 +7,18 @@ SKILL_PATH = os.path.join(
     os.path.dirname(__file__), "..", "llm-wiki", "SKILL.md"
 )
 
+SCHEMA_PATH = os.path.join(
+    os.path.dirname(__file__), "..", "llm-wiki", "references", "schema.md"
+)
+
 
 def _skill_text() -> str:
     with open(SKILL_PATH, encoding="utf-8") as f:
+        return f.read()
+
+
+def _schema_text() -> str:
+    with open(SCHEMA_PATH, encoding="utf-8") as f:
         return f.read()
 
 
@@ -77,6 +86,23 @@ def test_skill_documents_m4_codegraph():
     # hyphenated "name-based"), so they gate the diagnostic documentation.
     assert "resolution_rate" in text
     assert "name_based" in text
+
+
+def test_skill_documents_m7_stale_pages():
+    text = _skill_text()
+
+    # The stale-page command + the honest-signal token. Both are absent from the
+    # pre-M7 SKILL.md, so they gate the M7 documentation.
+    assert "stale_pages" in text
+    assert "since_unavailable" in text
+
+
+def test_schema_documents_stale_page_anchors():
+    text = _schema_text()
+
+    # schema.md must state that stale_pages consumes the footnote-def / source_path
+    # anchors (the token "stale_pages" is absent from the pre-M7 schema.md).
+    assert "stale_pages" in text
 
 
 def test_skill_documents_m5_query_filters():

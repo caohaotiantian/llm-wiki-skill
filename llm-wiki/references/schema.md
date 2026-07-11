@@ -432,3 +432,12 @@ The list is extensible — unknown types produce warnings but are never rejected
 | `links` | No | Typed relationships to other pages. List of `{target: "slug", type: "type"}` objects. See [Typed Links](#typed-links) for supported types. |
 | `weight` | No | Manual importance boost (number, default 0). Added directly to `computed_score`. Set by user to surface preferred pages. |
 | `computed_score` | No | Composite page score computed by `score_pages.py`. Do not edit manually — recalculated during ingest and lint. |
+
+**Source → page anchors (consumed by `stale_pages.py`).** The `stale_pages.py` maintenance tool
+reverses source→page links to name the wiki pages a changed source invalidated. It reads the
+**structured** citation surfaces only: **footnote definitions** `[^id]: [[raw/...]]` (primary),
+the `source_path` field (Source pages), and any `[[raw/...]]` entries in `sources:`. Note the
+convention that resolves the apparent tension above: although `sources:` *may* list raw wikilinks,
+the page templates ship `sources: []` and the canonical raw citations live in the **footnote
+definitions** (the v2 page format) — so footnote defs are the authoritative anchor `stale_pages`
+consumes, with `source_path`/`sources:` as supplementary.

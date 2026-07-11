@@ -446,6 +446,18 @@ Run in a terminal tab or cron job. Logs changes for the next conversation's auto
 
 For scheduled CI, the example workflow `examples/wiki-maintenance.yml` runs `scan.py --json` (guarded on a present `raw/`) alongside the link/footnote checks and opens a drift issue when `no_op` is false or any of `new`/`modified`/`failed`/`low_quality` is non-empty — so source drift (new or changed code/docs) is caught, not just link problems.
 
+#### Stale pages: which docs a source change invalidated
+
+`scan.py` says *that* `raw/` changed; `stale_pages.py` says *which wiki pages* now need review, by reversing the footnote-definition / `source_path` / `sources:` citations to the pages that document each changed source:
+
+```bash
+python <skill-dir>/scripts/stale_pages.py <vault-path> --since --json                 # durable: changed since last ingest
+python <skill-dir>/scripts/stale_pages.py <vault-path> --changed raw/x/y.py --json     # an explicit change set
+python <skill-dir>/scripts/stale_pages.py <vault-path> --json                          # default: the scan 'modified' bucket
+```
+
+It emits `{"stale": [{page, source, via, reason}], "stats": {changed, matched_sources, unmatched_sources}}`. The **default** signal (`scan modified`) only flags the edited-but-not-yet-re-ingested window; `--since` is the **durable** signal — it reports the `raw/` files changed since the `git_head` recorded in `.last-update.json`, so it still names stale pages *after* a re-ingest has cleared the scan signal. When `--since` cannot run (no marker or no git), the report sets `since_unavailable: true` rather than a false "nothing stale". `unmatched_sources` surfaces changed sources no page documents (a coverage gap). `wiki-maintenance.yml` runs `stale_pages.py --since --json` and names the stale pages in the drift issue.
+
 ### Cascading updates (diff-based re-ingestion)
 
 When a source is modified:
