@@ -270,6 +270,15 @@ python <skill-dir>/scripts/index.py query <vault-path> "query text" --expand-tho
 
 This combines vector similarity + keyword search via reciprocal rank fusion (RRF). Results include chunk excerpts and scores. `--expand` generates paraphrases and averages their embeddings for a single fast search. `--expand-thorough` runs separate searches per paraphrase and fuses results (slower, better recall). Both require an expansion API (see Query Expansion in Supporting Tools).
 
+**Narrow the scored search inline with `--type` / `--tag`:**
+
+```bash
+python <skill-dir>/scripts/index.py query <vault-path> "query text" --type concept --json
+python <skill-dir>/scripts/index.py query <vault-path> "query text" --tag source --tag python --json
+```
+
+`--type` and `--tag` apply a **hard pre-filter to both retrieval arms** (vector and keyword) before fusion, so results are scored *and* restricted in one call. `--tag` is repeatable and AND-combined (a page must carry every named tag); `--type` matches the page `type`. To scope a search to **code**, use `--tag source` — code-documenting pages carry `tags: [source]`. This is distinct from `query_filter.py` below, which filters on-disk frontmatter without ranking.
+
 **Narrow with attribute filters:**
 
 ```bash

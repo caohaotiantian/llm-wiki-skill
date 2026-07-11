@@ -25,7 +25,7 @@ from pathlib import Path
 from typing import Any
 
 from chunking import chunk_page
-from db_ops import search_hybrid_rows
+from db_ops import search_hybrid_rows, _type_tag_predicate
 from embeddings import get_provider, EmbeddingProvider
 from expansion import expand_query
 from frontmatter import parse as parse_frontmatter, parse_typed_links as _parse_typed_links_fm
@@ -470,6 +470,8 @@ def cmd_query(
     as_json: bool = False,
     expand: bool = False,
     expand_thorough: bool = False,
+    type: str | None = None,
+    tags: list[str] | None = None,
 ) -> list[dict]:
     """Hybrid search: vector + keyword with RRF fusion.
 
@@ -491,7 +493,7 @@ def cmd_query(
         )
         all_results: list[list[dict]] = []
         for pq in paraphrases:
-            sub = cmd_query(db, vault_path, provider, pq, as_json=False)
+            sub = cmd_query(db, vault_path, provider, pq, as_json=False, type=type, tags=tags)
             all_results.append(sub)
         rows = _merge_query_results(all_results)
 
@@ -538,20 +540,24 @@ def cmd_query(
 
         # RRF hybrid search: vector rank + keyword rank fused via reciprocal
         # rank fusion. The SQL lives once in db_ops (shared with storage.py).
-        rows = search_hybrid_rows(db, query_text, query_embedding, limit=20)
+        rows = search_hybrid_rows(db, query_text, query_embedding, limit=20, type=type, tags=tags)
     else:
-        # Keyword-only fallback
-        sql = """
+        # Keyword-only fallback. Inline SQL (not search_hybrid_rows); the
+        # type/tag predicate is spliced in directly so this path honors the
+        # filter too (query_text is $1, so filter params start at $2).
+        pred, pred_params, _ = _type_tag_predicate("p", type, tags, first_index=2)
+        where_extra = (" AND " + pred) if pred else ""
+        sql = f"""
         SELECT p.slug AS page_slug, NULL AS chunk_index,
                'compiled_truth' AS chunk_source,
                LEFT(p.compiled_truth, 300) AS chunk_text,
                ts_rank(p.search_vector, websearch_to_tsquery('english', $1)) AS score
         FROM pages p
-        WHERE p.search_vector @@ websearch_to_tsquery('english', $1)
+        WHERE p.search_vector @@ websearch_to_tsquery('english', $1){where_extra}
         ORDER BY score DESC
         LIMIT 20
         """
-        rows = db.query(sql, [query_text])
+        rows = db.query(sql, [query_text, *pred_params])
 
     # Staleness check: compare page updated_at vs latest timeline entry
     _annotate_staleness(db, rows)
@@ -818,6 +824,8 @@ def main():
     p_query.add_argument("--json", action="store_true", dest="json_output", default=False, help="Output results as JSON")
     p_query.add_argument("--expand", action="store_true", help="Fast expansion: average embeddings")
     p_query.add_argument("--expand-thorough", action="store_true", help="Thorough expansion: multi-query RRF")
+    p_query.add_argument("--type", default=None, help="Restrict results to this page type")
+    p_query.add_argument("--tag", action="append", default=None, help="Restrict to pages carrying this tag (repeatable)")
 
     p_verify = sub.add_parser("verify", help="Health check")
     p_verify.add_argument("vault_path", type=Path, help="Path to vault directory")
@@ -839,7 +847,7 @@ def main():
             cmd_sync(db, args.vault_path, provider)
         elif args.command == "query":
             provider = get_provider(args.provider)
-            cmd_query(db, args.vault_path, provider, args.query_text, as_json=args.json_output, expand=args.expand, expand_thorough=args.expand_thorough)
+            cmd_query(db, args.vault_path, provider, args.query_text, as_json=args.json_output, expand=args.expand, expand_thorough=args.expand_thorough, type=args.type, tags=args.tag)
         elif args.command == "verify":
             cmd_verify(db, args.vault_path)
     finally:

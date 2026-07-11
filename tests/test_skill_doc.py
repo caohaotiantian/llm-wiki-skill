@@ -77,3 +77,14 @@ def test_skill_documents_m4_codegraph():
     # hyphenated "name-based"), so they gate the diagnostic documentation.
     assert "resolution_rate" in text
     assert "name_based" in text
+
+
+def test_skill_documents_m5_query_filters():
+    text = _skill_text()
+
+    # The inline scored filters on `query`. `--type`/`--tag` and the distinctive
+    # phrase are absent from the pre-M5 SKILL.md (query_filter.py used `--where`),
+    # so they gate the M5 documentation.
+    assert "--type concept" in text
+    assert "--tag source" in text
+    assert "hard pre-filter to both retrieval arms" in text

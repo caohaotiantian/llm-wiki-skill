@@ -3,6 +3,7 @@
 
 import sys
 import os
+import hashlib
 import tempfile
 from pathlib import Path
 from unittest.mock import MagicMock, patch
@@ -425,9 +426,104 @@ def test_cmd_query_vector_branch_delegates_to_shared_rrf():
         with tempfile.TemporaryDirectory() as tmp:
             results = cmd_query(db, Path(tmp), provider, "test search")
 
-    spy.assert_called_once_with(db, "test search", [0.1, 0.2], limit=20)
+    spy.assert_called_once_with(db, "test search", [0.1, 0.2], limit=20, type=None, tags=None)
     assert [r["page_slug"] for r in results] == ["alpha"]
     assert "stale" in results[0]
+
+
+def test_cmd_query_vector_branch_threads_type_tag():
+    """M5 AC-5: type/tags are forwarded into the shared RRF search call."""
+    db = _mock_db()
+    provider = MagicMock()
+    provider.dimension.return_value = 2
+    provider.embed_batch.return_value = [[0.1, 0.2]]
+
+    with patch("index.search_hybrid_rows", return_value=[]) as spy:
+        with tempfile.TemporaryDirectory() as tmp:
+            cmd_query(db, Path(tmp), provider, "q", type="source", tags=["python"])
+
+    spy.assert_called_once_with(db, "q", [0.1, 0.2], limit=20, type="source", tags=["python"])
+
+
+def test_cmd_query_keyword_only_filtered():
+    """M5 AC-4: the NullProvider inline keyword SQL carries the type/tag predicate.
+
+    This is the path the L1 review showed would otherwise silently return
+    unfiltered results (the inline fallback is not search_hybrid_rows).
+    """
+    db = _mock_db()
+    provider = NullProvider()
+
+    with tempfile.TemporaryDirectory() as tmp:
+        cmd_query(db, Path(tmp), provider, "q", type="source", tags=["python"])
+
+    # Select the keyword query (not the _annotate_staleness call, which has no tsquery).
+    kw = [c for c in db.query.call_args_list if "websearch_to_tsquery" in c.args[0]]
+    assert len(kw) == 1
+    sql, params = kw[0].args[0], kw[0].args[1]
+    assert "p.type = $2" in sql
+    assert "EXISTS (SELECT 1 FROM tags WHERE tags.page_slug = p.slug AND tags.tag = $3)" in sql
+    assert params == ["q", "source", "python"]
+
+
+# Frozen sha256 of the unfiltered inline keyword SQL. If this breaks, the
+# NullProvider no-filter path changed — confirm intentional, then update it.
+_GOLDEN_INLINE_KEYWORD_SHA256 = (
+    "f2be751fcab34e37abd9d4316b2bcbf197edf107786d10bc819908ed7604a079"
+)
+
+
+def test_cmd_query_keyword_only_unfiltered_unchanged():
+    """No type/tags -> inline keyword SQL has no filter artifacts, one bound param."""
+    db = _mock_db()
+    provider = NullProvider()
+
+    with tempfile.TemporaryDirectory() as tmp:
+        cmd_query(db, Path(tmp), provider, "q")
+
+    kw = [c for c in db.query.call_args_list if "websearch_to_tsquery" in c.args[0]]
+    assert len(kw) == 1
+    sql, params = kw[0].args[0], kw[0].args[1]
+    assert "p.type = $" not in sql
+    assert "EXISTS (SELECT 1 FROM tags" not in sql
+    assert params == ["q"]
+    # Byte-identity pin: catches a dropped `if pred else ""` guard that would
+    # emit a dangling `AND` (which the negative asserts above would miss).
+    assert hashlib.sha256(sql.encode()).hexdigest() == _GOLDEN_INLINE_KEYWORD_SHA256
+
+
+def test_cmd_query_thorough_forwards_type_tag():
+    """M5 AC-6: --expand-thorough forwards type/tags into each recursive sub-query."""
+    db = _mock_db()
+    provider = NullProvider()
+
+    with patch("index.expand_query", return_value=["q1", "q2"]):
+        with tempfile.TemporaryDirectory() as tmp:
+            cmd_query(db, Path(tmp), provider, "q", expand_thorough=True, type="source")
+
+    kw = [c for c in db.query.call_args_list if "websearch_to_tsquery" in c.args[0]]
+    assert len(kw) >= 2  # one keyword search per paraphrase
+    for c in kw:
+        assert "p.type = $2" in c.args[0]
+        assert "source" in c.args[1]
+
+
+def test_main_query_threads_type_tag(tmp_path):
+    """M5 AC-5: the --type/--tag CLI flags are plumbed into cmd_query."""
+    vault = _make_vault(tmp_path, {"a.md": "---\ntags: [source]\n---\n\n# A\n"})
+    argv = ["index.py", "query", str(vault), "q",
+            "--type", "source", "--tag", "python", "--provider", "null", "--json"]
+    import index
+    with patch.object(sys, "argv", argv), \
+         patch("index.get_db_client", return_value=_mock_db()), \
+         patch("index.get_provider", return_value=NullProvider()), \
+         patch("index.cmd_query", return_value=[]) as mock_cq:
+        index.main()
+
+    mock_cq.assert_called_once()
+    _, kwargs = mock_cq.call_args
+    assert kwargs["type"] == "source"
+    assert kwargs["tags"] == ["python"]
 
 
 # ---------------------------------------------------------------------------
