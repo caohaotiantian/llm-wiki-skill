@@ -25,7 +25,7 @@ from pathlib import Path
 from typing import Any
 
 from chunking import chunk_page
-from db_ops import search_hybrid_rows, _type_tag_predicate
+from db_ops import search_hybrid_rows, search_symbol_rows, _type_tag_predicate
 from embeddings import get_provider, EmbeddingProvider
 from expansion import expand_query
 from frontmatter import parse as parse_frontmatter, parse_typed_links as _parse_typed_links_fm
@@ -585,6 +585,31 @@ def cmd_query(
     return rows
 
 
+def cmd_symbol(
+    db: DbClient, name: str, *, kind: str | None = None, as_json: bool = False
+) -> list[dict]:
+    """Look up code symbols by name and print each match's ``file:line`` + kind.
+
+    A structured lookup distinct from hybrid search: no embedding provider is
+    constructed.  Returns the result rows (also printed unless *as_json*).
+    """
+    rows = search_symbol_rows(db, name, kind=kind)
+
+    if as_json:
+        print(json.dumps(rows, indent=2, default=str))
+        return rows
+
+    if not rows:
+        print("No symbols found.")
+        return rows
+
+    print(f"Found {len(rows)} symbol(s) for: {name}\n")
+    for row in rows:
+        print(f"  {row['file_path']}:{row['line']}  ({row['kind']})  {row['name']}")
+
+    return rows
+
+
 def cmd_verify(db: DbClient, vault_path: Path) -> dict:
     """Health check: embedding coverage, stale pages, orphans, dangling links."""
     pages = scan_wiki_pages(vault_path)
@@ -857,13 +882,15 @@ def main():
 
     p_query = sub.add_parser("query", help="Hybrid search")
     p_query.add_argument("vault_path", type=Path, help="Path to vault directory")
-    p_query.add_argument("query_text", help="Search query")
+    p_query.add_argument("query_text", nargs="?", default=None, help="Search query (omit when using --symbol)")
     p_query.add_argument("--provider", default=None, help="Embedding provider: null, local, openai/remote (default: auto-detect)")
     p_query.add_argument("--json", action="store_true", dest="json_output", default=False, help="Output results as JSON")
     p_query.add_argument("--expand", action="store_true", help="Fast expansion: average embeddings")
     p_query.add_argument("--expand-thorough", action="store_true", help="Thorough expansion: multi-query RRF")
     p_query.add_argument("--type", default=None, help="Restrict results to this page type")
     p_query.add_argument("--tag", action="append", default=None, help="Restrict to pages carrying this tag (repeatable)")
+    p_query.add_argument("--symbol", default=None, help="Look up a code symbol by name (exact or substring); returns file:line")
+    p_query.add_argument("--kind", default=None, help="With --symbol, restrict to this symbol kind (function/class/method/import)")
 
     p_verify = sub.add_parser("verify", help="Health check")
     p_verify.add_argument("vault_path", type=Path, help="Path to vault directory")
@@ -884,8 +911,15 @@ def main():
             provider = get_provider(args.provider)
             cmd_sync(db, args.vault_path, provider)
         elif args.command == "query":
-            provider = get_provider(args.provider)
-            cmd_query(db, args.vault_path, provider, args.query_text, as_json=args.json_output, expand=args.expand, expand_thorough=args.expand_thorough, type=args.type, tags=args.tag)
+            if (args.query_text is None) == (args.symbol is None):
+                parser.error("provide exactly one of QUERY_TEXT or --symbol")
+            if args.kind is not None and args.symbol is None:
+                parser.error("--kind requires --symbol")
+            if args.symbol is not None:
+                cmd_symbol(db, args.symbol, kind=args.kind, as_json=args.json_output)
+            else:
+                provider = get_provider(args.provider)
+                cmd_query(db, args.vault_path, provider, args.query_text, as_json=args.json_output, expand=args.expand, expand_thorough=args.expand_thorough, type=args.type, tags=args.tag)
         elif args.command == "verify":
             cmd_verify(db, args.vault_path)
     finally:

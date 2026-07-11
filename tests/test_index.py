@@ -5,6 +5,7 @@ import sys
 import os
 import hashlib
 import tempfile
+import pytest
 from pathlib import Path
 from unittest.mock import MagicMock, patch
 
@@ -1033,6 +1034,27 @@ def test_parse_symbols_outline_no_section():
     assert _parse_symbols_outline("# Title\n\nNo symbols section here.") == []
 
 
+def test_parse_symbols_outline_stops_at_next_section():
+    """Guard the ## Symbols section boundary against a greedy-regex regression: a
+    symbol-shaped line in a LATER section must be excluded (full codewiki layout)."""
+    body = (
+        "Defines 1 function(s).\n\n"
+        "## Symbols\n\n"
+        "- os.path (import, line 3)\n"
+        "- login (function, line 40)\n\n"
+        "## Dependencies Out\n\n"
+        "- [[mod-x]] (imports)\n\n"
+        "## Dependencies In\n\n"
+        "- caller (references)\n\n"
+        "## Rank\n\n"
+        "- decoy (function, line 999)\n"   # symbol-shaped but outside ## Symbols → excluded
+    )
+    assert _parse_symbols_outline(body) == [
+        ("os.path", "import", 3),
+        ("login", "function", 40),
+    ]
+
+
 def _symbol_page(source_path=None, body="## Symbols\n\n- login (function, line 40)\n"):
     fm = {"tags": ["source"], "type": "code"}
     if source_path is not None:
@@ -1075,3 +1097,83 @@ def test_upsert_page_no_source_path_deletes_but_no_insert():
     sqls = [s[0] for s in statements]
     assert any("DELETE FROM code_symbols WHERE page_slug = $1" in s for s in sqls)
     assert not any("INSERT INTO code_symbols" in s for s in sqls)
+
+
+# ---------------------------------------------------------------------------
+# query --symbol CLI (M9)
+# ---------------------------------------------------------------------------
+
+def test_main_symbol_path_calls_cmd_symbol(tmp_path):
+    """AC-6(i): --symbol runs the symbol path (not cmd_query) and skips get_provider."""
+    vault = _make_vault(tmp_path, {"a.md": "---\ntags: [source]\n---\n\n# A\n"})
+    argv = ["index.py", "query", str(vault), "--symbol", "login",
+            "--kind", "function", "--json"]
+    import index
+    provider_spy = MagicMock()
+    with patch.object(sys, "argv", argv), \
+         patch("index.get_db_client", return_value=_mock_db()), \
+         patch("index.get_provider", provider_spy), \
+         patch("index.search_symbol_rows",
+               return_value=[{"page_slug": "p", "file_path": "a/b.py",
+                              "name": "login", "kind": "function", "line": 40}]) as mock_ss, \
+         patch("index.cmd_query") as mock_cq:
+        index.main()
+
+    mock_ss.assert_called_once()
+    call_args, call_kwargs = mock_ss.call_args
+    assert "login" in call_args or call_kwargs.get("name") == "login"
+    assert call_kwargs.get("kind") == "function"
+    provider_spy.assert_not_called()   # pure SQL lookup — no embedding model
+    mock_cq.assert_not_called()        # not the hybrid path
+
+
+def test_main_symbol_and_query_mutually_exclusive(tmp_path):
+    """AC-6(ii): a positional query AND --symbol is an error."""
+    vault = _make_vault(tmp_path, {"a.md": "---\ntags: [source]\n---\n\n# A\n"})
+    argv = ["index.py", "query", str(vault), "q", "--symbol", "login"]
+    import index
+    with patch.object(sys, "argv", argv), \
+         patch("index.get_db_client", return_value=_mock_db()):
+        with pytest.raises(SystemExit):
+            index.main()
+
+
+def test_main_query_requires_query_or_symbol(tmp_path):
+    """AC-6(ii): neither a positional query nor --symbol is an error."""
+    vault = _make_vault(tmp_path, {"a.md": "---\ntags: [source]\n---\n\n# A\n"})
+    argv = ["index.py", "query", str(vault)]
+    import index
+    with patch.object(sys, "argv", argv), \
+         patch("index.get_db_client", return_value=_mock_db()):
+        with pytest.raises(SystemExit):
+            index.main()
+
+
+def test_main_kind_requires_symbol(tmp_path):
+    """AC-6(ii): --kind without --symbol is an error."""
+    vault = _make_vault(tmp_path, {"a.md": "---\ntags: [source]\n---\n\n# A\n"})
+    argv = ["index.py", "query", str(vault), "q", "--kind", "function"]
+    import index
+    with patch.object(sys, "argv", argv), \
+         patch("index.get_db_client", return_value=_mock_db()):
+        with pytest.raises(SystemExit):
+            index.main()
+
+
+def test_cmd_symbol_empty_graceful(capsys):
+    """AC-7: no rows -> clean message, exit 0, no crash."""
+    from index import cmd_symbol
+    with patch("index.search_symbol_rows", return_value=[]):
+        cmd_symbol(_mock_db(), "nope")
+    assert "No symbols found" in capsys.readouterr().out
+
+
+def test_cmd_symbol_prints_file_line(capsys):
+    from index import cmd_symbol
+    with patch("index.search_symbol_rows",
+               return_value=[{"page_slug": "p", "file_path": "a/b.py",
+                              "name": "login", "kind": "function", "line": 40}]):
+        cmd_symbol(_mock_db(), "login")
+    out = capsys.readouterr().out
+    assert "a/b.py:40" in out
+    assert "login" in out
