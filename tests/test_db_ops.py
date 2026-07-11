@@ -3,10 +3,12 @@
 
 import sys
 import os
+import hashlib
 from copy import deepcopy
 
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "llm-wiki", "scripts"))
 
+import db_ops
 from db_ops import (
     get_page_row,
     upsert_page_row,
@@ -18,6 +20,7 @@ from db_ops import (
     replace_tags,
     search_keyword_rows,
     search_hybrid_rows,
+    _type_tag_predicate,
 )
 
 
@@ -230,3 +233,95 @@ def test_search_hybrid_rows_limit():
     db.push_query_result(many)
     rows = search_hybrid_rows(db, "q", [0.0], limit=3)
     assert len(rows) == 3
+
+
+# ---------------------------------------------------------------------------
+# Tests — type/tag filter (M5)
+# ---------------------------------------------------------------------------
+
+def test_type_tag_predicate_alias_anchored():
+    """AC-7: the predicate is anchored to the CTE alias, never the bare `pages`."""
+    fragment, params, next_index = _type_tag_predicate("p", type="source", tags=[], first_index=3)
+    assert "p.type = $3" in fragment
+    assert params == ["source"]
+    assert next_index == 4
+    # The bare table name would raise "invalid reference to FROM-clause entry"
+    # inside an aliased CTE — it must never appear.
+    assert "pages.slug" not in fragment
+    assert "pages.type" not in fragment
+
+
+def test_type_tag_predicate_multi_tag_numbering():
+    """AC-2: each tag becomes its own positionally-numbered EXISTS from first_index."""
+    fragment, params, next_index = _type_tag_predicate(
+        "p", type=None, tags=["source", "python"], first_index=3
+    )
+    assert fragment.count("EXISTS (SELECT 1 FROM tags WHERE tags.page_slug = p.slug") == 2
+    assert "tags.tag = $3" in fragment
+    assert "tags.tag = $4" in fragment
+    assert " AND " in fragment  # the two EXISTS are AND-joined
+    assert params == ["source", "python"]
+    assert next_index == 5
+
+
+def test_type_tag_predicate_type_and_tags_combined():
+    """type first ($first_index), then each tag; AND-joined."""
+    fragment, params, next_index = _type_tag_predicate(
+        "p", type="source", tags=["python"], first_index=3
+    )
+    assert fragment == (
+        "p.type = $3 AND EXISTS (SELECT 1 FROM tags "
+        "WHERE tags.page_slug = p.slug AND tags.tag = $4)"
+    )
+    assert params == ["source", "python"]
+    assert next_index == 5
+
+
+def test_type_tag_predicate_empty_is_noop():
+    """No filters -> empty fragment, no params, index unchanged."""
+    assert _type_tag_predicate("p", type=None, tags=None, first_index=3) == ("", [], 3)
+    assert _type_tag_predicate("p", type=None, tags=[], first_index=3) == ("", [], 3)
+
+
+def test_search_hybrid_rows_filtered_both_ctes():
+    """AC-1 present / AC-3 construction: predicate lands in BOTH CTEs + JOIN in vector_hits."""
+    db = MockDb()
+    db.push_query_result([
+        {"page_slug": "p1", "chunk_text": "t", "chunk_source": "compiled_truth", "score": 0.8},
+    ])
+    search_hybrid_rows(db, "q", [0.1, 0.2], limit=20, type="source", tags=["python"])
+    sql = db.calls[0][1]
+    params = db.calls[0][2]
+    # vector_hits gains the FK join so it can filter on pages.type/tags
+    assert "JOIN pages p ON p.slug = content_chunks.page_slug" in sql
+    # The full predicate appears in BOTH the vector_hits and keyword_hits CTEs
+    assert sql.count("p.type = $3") == 2
+    assert sql.count("tags.tag = $4") == 2
+    # One param set, appended once after [emb_literal, query]
+    assert params == ["[0.1,0.2]", "q", "source", "python"]
+
+
+# Frozen sha256 of the original (pre-M5) hybrid SQL. If a future edit to
+# _HYBRID_SQL changes the emitted no-filter query, this digest breaks: confirm
+# the change is intentional, then update this constant.
+GOLDEN_NOFILTER_HYBRID_SHA256 = (
+    "1bec0c84cfe44683d716b6129ca50c5f3818d28b91f38815a386c0f64b0af102"
+)
+
+
+def test_search_hybrid_rows_unfiltered_byte_identical():
+    """AC-1 byte-identity: no type/tags -> no filter artifacts, exactly 2 bound params."""
+    db = MockDb()
+    db.push_query_result([])
+    search_hybrid_rows(db, "q", [0.1, 0.2], limit=20)
+    sql = db.calls[0][1]
+    params = db.calls[0][2]
+    # The unfiltered path injects nothing.
+    assert "JOIN pages p" not in sql
+    assert "p.type = $" not in sql
+    assert "EXISTS (SELECT 1 FROM tags" not in sql
+    assert params == ["[0.1,0.2]", "q"]
+    # The unfiltered branch returns the _HYBRID_SQL constant verbatim ...
+    assert sql == db_ops._HYBRID_SQL
+    # ... and that constant is frozen byte-for-byte to the original literal.
+    assert hashlib.sha256(sql.encode()).hexdigest() == GOLDEN_NOFILTER_HYBRID_SHA256

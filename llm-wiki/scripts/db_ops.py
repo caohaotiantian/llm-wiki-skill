@@ -138,6 +138,39 @@ def replace_tags(db: Any, slug: str, tags: list[str]) -> None:
 # Search
 # ---------------------------------------------------------------------------
 
+def _type_tag_predicate(
+    alias: str,
+    type: str | None,
+    tags: list[str] | None,
+    first_index: int,
+) -> tuple[str, list, int]:
+    """Build an AND-joined type/tag filter fragment anchored to *alias*.
+
+    Returns ``(fragment, params, next_index)``.  The fragment carries no
+    leading ``AND``/``WHERE`` — a caller inserts it as
+    ``<existing WHERE cond> AND <fragment>``.  Predicate shapes mirror
+    ``list_page_rows`` but are re-anchored to the CTE *alias* (never the bare
+    ``pages`` name, which raises "invalid reference to FROM-clause entry" once
+    the table is aliased).  Params are bound positionally starting at
+    *first_index*.  Empty inputs yield ``("", [], first_index)``.
+    """
+    conditions: list[str] = []
+    params: list = []
+    i = first_index
+    if type is not None:
+        conditions.append(f"{alias}.type = ${i}")
+        params.append(type)
+        i += 1
+    for tag in tags or []:
+        conditions.append(
+            f"EXISTS (SELECT 1 FROM tags WHERE tags.page_slug = {alias}.slug "
+            f"AND tags.tag = ${i})"
+        )
+        params.append(tag)
+        i += 1
+    return " AND ".join(conditions), params, i
+
+
 def search_keyword_rows(db: Any, query: str, limit: int = 10) -> list[dict]:
     """Full-text keyword search using tsvector."""
     return db.query(
@@ -150,13 +183,7 @@ def search_keyword_rows(db: Any, query: str, limit: int = 10) -> list[dict]:
     )
 
 
-def search_hybrid_rows(
-    db: Any, query: str, embedding: list[float], limit: int = 10
-) -> list[dict]:
-    """Hybrid search: vector + keyword with RRF fusion."""
-    emb_literal = "[" + ",".join(str(x) for x in embedding) + "]"
-    rows = db.query(
-        """
+_HYBRID_SQL = """
         WITH
         vector_hits AS (
             SELECT page_slug, chunk_index, chunk_source, chunk_text,
@@ -190,8 +217,47 @@ def search_hybrid_rows(
         SELECT DISTINCT ON (page_slug) page_slug, chunk_text, chunk_source, score
         FROM fused
         ORDER BY page_slug, score DESC
-        """,
-        [emb_literal, query],
-    )
+        """
+
+
+def search_hybrid_rows(
+    db: Any, query: str, embedding: list[float], limit: int = 10,
+    *, type: str | None = None, tags: list[str] | None = None,
+) -> list[dict]:
+    """Hybrid search: vector + keyword with RRF fusion.
+
+    Optional *type* / *tags* apply a hard pre-filter symmetrically to both the
+    vector and keyword arms (D1/D2).  When both are absent the emitted SQL is
+    the unfiltered query unchanged.
+    """
+    emb_literal = "[" + ",".join(str(x) for x in embedding) + "]"
+    params: list[Any] = [emb_literal, query]
+    if type is None and not tags:
+        sql = _HYBRID_SQL
+    else:
+        pred, pred_params, _ = _type_tag_predicate("p", type, tags, first_index=3)
+        params += pred_params
+        # Insert the predicate into both CTEs; the vector arm also needs the
+        # FK join to reach pages.type / tags.  The same $3.. params are
+        # referenced in both CTEs (bound once).
+        sql = _HYBRID_SQL.replace(
+            "            FROM content_chunks\n"
+            "            WHERE embedding IS NOT NULL",
+            "            FROM content_chunks\n"
+            "            JOIN pages p ON p.slug = content_chunks.page_slug\n"
+            "            WHERE embedding IS NOT NULL AND " + pred,
+        ).replace(
+            "            WHERE search_vector @@ query\n",
+            "            WHERE search_vector @@ query AND " + pred + "\n",
+        )
+        # Fail loudly if an anchor drifted from _HYBRID_SQL and a .replace()
+        # silently no-oped: the predicate must land in BOTH CTEs, else one
+        # retrieval arm would return unfiltered results.
+        if sql.count(pred) != 2:
+            raise RuntimeError(
+                "search_hybrid_rows: type/tag predicate did not splice into both "
+                "CTEs — an _HYBRID_SQL anchor drifted from the .replace() targets"
+            )
+    rows = db.query(sql, params)
     rows.sort(key=lambda r: r.get("score", 0), reverse=True)
     return rows[:limit]
