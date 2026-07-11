@@ -5,6 +5,7 @@ import sys
 import os
 import json
 import shutil
+import subprocess
 
 import pytest
 
@@ -12,6 +13,18 @@ sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "llm-wiki", "sc
 
 import scan
 import extract
+
+
+_GIT_ENV = {
+    **os.environ,
+    "GIT_AUTHOR_NAME": "t", "GIT_AUTHOR_EMAIL": "t@t",
+    "GIT_COMMITTER_NAME": "t", "GIT_COMMITTER_EMAIL": "t@t",
+}
+
+
+def _git(root, *args):
+    subprocess.run(["git", "-C", str(root), *args], check=True,
+                   capture_output=True, env=_GIT_ENV)
 
 
 def _make_vault(tmp_path, sources=None):
@@ -297,3 +310,79 @@ def test_sniff_native_unknown_ext_classified_text(tmp_path):
     xyz_entries = [f for f in report["new"] if f["path"].endswith("foo.xyz")]
     assert len(xyz_entries) == 1
     assert xyz_entries[0]["type"] == "text"
+
+
+# T1: changed_paths_since_marker (M7 Phase 1) ------------------------------
+
+requires_git = pytest.mark.skipif(shutil.which("git") is None, reason="git not available")
+
+
+@requires_git
+def test_changed_paths_since_marker_durable(tmp_path):
+    """The durable signal returns vault-relative raw/ paths changed since the marked commit."""
+    vault = _make_vault(tmp_path, {"x/y.py": b"def f():\n    return 1\n"})
+    _git(vault, "init")
+    _git(vault, "add", "raw/x/y.py")
+    _git(vault, "commit", "-m", "base")
+    scan.write_marker(vault)  # records git_head = base commit; .last-update.json stays untracked
+    (vault / "raw" / "x" / "y.py").write_bytes(b"def f():\n    return 2\n")
+    _git(vault, "add", "raw/x/y.py")
+    _git(vault, "commit", "-m", "change y")
+
+    paths, available = scan.changed_paths_since_marker(vault)
+    assert available is True
+    assert paths == ["raw/x/y.py"]
+
+
+@requires_git
+def test_changed_paths_since_marker_nested_subdir(tmp_path):
+    """When the vault is a git SUBDIRECTORY, paths are vault-relative (not <prefix>/raw/...)."""
+    git_root = tmp_path / "repo"
+    (git_root / "sub" / "raw" / "x").mkdir(parents=True)
+    (git_root / "sub" / "wiki").mkdir(parents=True)
+    (git_root / "sub" / "raw" / "x" / "y.py").write_bytes(b"a = 1\n")
+    (git_root / "top.txt").write_text("top\n")  # a file outside the vault subdir
+    _git(git_root, "init")
+    _git(git_root, "add", "-A")
+    _git(git_root, "commit", "-m", "base")
+    vault = git_root / "sub"
+    scan.write_marker(vault)
+    (vault / "raw" / "x" / "y.py").write_bytes(b"a = 2\n")
+    (git_root / "top.txt").write_text("top changed\n")  # a genuinely-changed out-of-vault file
+    _git(git_root, "add", "sub/raw/x/y.py", "top.txt")
+    _git(git_root, "commit", "-m", "change y + top")
+
+    paths, available = scan.changed_paths_since_marker(vault)
+    assert available is True
+    # vault-relative (not "sub/raw/x/y.py"); the changed out-of-vault top.txt is dropped.
+    assert paths == ["raw/x/y.py"]
+
+
+@requires_git
+def test_changed_paths_since_marker_unavailable(tmp_path):
+    """No marker (or no git_head) degrades to ([], False), never a false empty all-clear."""
+    vault = _make_vault(tmp_path, {"x/y.py": b"a = 1\n"})
+    _git(vault, "init")
+    _git(vault, "add", "-A")
+    _git(vault, "commit", "-m", "base")
+    # No .last-update.json written.
+    paths, available = scan.changed_paths_since_marker(vault)
+    assert paths == []
+    assert available is False
+
+
+@requires_git
+def test_changed_paths_since_marker_nonascii(tmp_path):
+    """Non-ASCII paths survive via git diff -z (not C-quoted and dropped)."""
+    vault = _make_vault(tmp_path, {"café.py": b"a = 1\n"})
+    _git(vault, "init")
+    _git(vault, "add", "raw/café.py")
+    _git(vault, "commit", "-m", "base")
+    scan.write_marker(vault)
+    (vault / "raw" / "café.py").write_bytes(b"a = 2\n")
+    _git(vault, "add", "raw/café.py")
+    _git(vault, "commit", "-m", "change café")
+
+    paths, available = scan.changed_paths_since_marker(vault)
+    assert available is True
+    assert paths == ["raw/café.py"]

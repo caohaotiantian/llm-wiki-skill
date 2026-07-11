@@ -120,6 +120,67 @@ def write_marker(vault_path: Path) -> dict:
     return marker
 
 
+def _git_capture(vault_path: Path, args) -> str | None:
+    """Run ``git -C <vault> <args>``; return stdout, or None if git/repo absent.
+
+    Decodes with ``errors="surrogateescape"`` so non-ASCII paths survive verbatim
+    (mirrors ``code_symbols._git_capture``); git-optional like ``_git_head``.
+    """
+    try:
+        result = subprocess.run(
+            ["git", "-C", str(vault_path), *args],
+            capture_output=True, text=True, timeout=5,
+            encoding="utf-8", errors="surrogateescape",
+        )
+    except (FileNotFoundError, subprocess.TimeoutExpired, OSError):
+        return None
+    if result.returncode != 0:
+        return None
+    return result.stdout
+
+
+def changed_paths_since_marker(vault_path: Path) -> tuple[list[str], bool]:
+    """Vault-relative paths changed since the marker's ``git_head`` (durable signal).
+
+    Reads ``git_head`` from ``<vault>/.last-update.json`` and diffs it against ``HEAD``.
+    ``git diff --name-only`` emits git-root-relative paths, so the git root is discovered
+    via ``rev-parse --show-toplevel`` and its prefix stripped — a vault that is a git
+    *subdirectory* then yields vault-relative ``raw/...``, not ``<prefix>/raw/...``.
+    ``-z`` keeps non-ASCII / newline-bearing filenames intact, and both vault and root are
+    realpath-canonicalized before the prefix is computed (a symlinked component would
+    otherwise produce a garbage prefix that drops every path). Returns
+    ``(sorted_paths, available)``; ``available`` is False when the marker / ``git_head`` /
+    git is missing, so an empty result is never mistaken for a genuine all-clear.
+    """
+    marker = read_marker(vault_path)
+    git_head = (marker or {}).get("git_head")
+    if not git_head:
+        return [], False
+    toplevel = _git_capture(vault_path, ["rev-parse", "--show-toplevel"])
+    if toplevel is None:
+        return [], False
+    diff = _git_capture(vault_path, ["diff", "-z", "--name-only", git_head, "HEAD"])
+    if diff is None:
+        return [], False
+
+    prefix = os.path.relpath(
+        os.path.realpath(str(vault_path)), os.path.realpath(toplevel.strip())
+    )
+    changed: set[str] = set()
+    for path in diff.split("\x00"):
+        if not path:
+            continue
+        norm = os.path.normpath(path)
+        if prefix == ".":
+            rel = norm
+        elif norm == prefix or not norm.startswith(prefix + os.sep):
+            continue  # the vault node itself, or a change outside the vault
+        else:
+            rel = norm[len(prefix) + 1:]
+        changed.add(rel)
+    return sorted(changed), True
+
+
 def annotate_no_op(vault_path: Path, report: dict) -> None:
     """Add update_marker + no_op to the report (does not short-circuit scan_raw)."""
     current = raw_tree_hash(vault_path)
